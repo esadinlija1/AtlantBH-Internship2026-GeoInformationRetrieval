@@ -20,26 +20,30 @@ Query types (per split)
 * cross_lingual     (8) English category queries ("museums in Sarajevo") and Cyrillic queries
                         (entity names and category + city), expected computed as above.
 
-Usage:  python -m geoir.generate_eval_set   (or python src/geoir/generate_eval_set.py)
+Usage:  uv run python -m geoir.evaluation.generate_eval_set
+
+The generators below are also reused by `prepare_manual_batch.py`, which passes an optional
+`skip(key, ids)` callable to drop (type, place, intent, features) combinations that already exist.
 """
 from __future__ import annotations
 
 import json
 import random
 import re
-import unicodedata
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from geoir.query.normalize import fold_diacritics, to_cyrillic
+
+
 def fold(s: str) -> str:
-    s = s.casefold().replace("đ", "dj")
-    return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return fold_diacritics(s.casefold())
 
 
 SEED = 42
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]   # src/geoir/evaluation/<file> -> repo root
 IN_PATH = ROOT / "data" / "processed" / "pois_clean.parquet"
 OUT_DIR = ROOT / "data" / "eval"
 COLUMNS = ["id", "primary_name", "primary_category", "category_label", "lat", "lon", "city", "filters", "opening_hours"]
@@ -177,10 +181,6 @@ EN_TEMPLATES_NATURE = ["{x} near {p}", "{x} around {p}"]
 CYR_CATEGORY = {"апотека": "pharmacy", "пекара": "bakery", "хотел": "hotel", "музеј": "museum", "банка": "bank",
                 "пошта": "post_office", "ресторан": "restaurant", "кафић": "cafe"}
 
-LAT2CYR = {"lj": "љ", "nj": "њ", "dž": "џ", "Lj": "Љ", "Nj": "Њ", "Dž": "Џ", "LJ": "Љ", "NJ": "Њ", "DŽ": "Џ"}
-LAT2CYR_1 = dict(zip("abcčćdđefghijklmnoprsštuvzž", "абцчћдђефгхијклмнопрсштувзж"))
-LAT2CYR_1.update({k.upper(): v.upper() for k, v in LAT2CYR_1.items()})
-
 
 # --------------------------------------------------------------------------------------------- helpers
 def haversine_km(lat, lon, lat0, lon0):
@@ -197,12 +197,6 @@ def name_key(s: str) -> str:
 def accusative(phrase: str) -> str:
     """Accusative of the category phrases used here: feminine -a nouns/adjectives take -u, the rest are unchanged."""
     return " ".join(w[:-1] + "u" if phrase in FEMININE and w.endswith("a") else w for w in phrase.split())
-
-
-def to_cyrillic(s: str) -> str:
-    for lat, cyr in LAT2CYR.items():
-        s = s.replace(lat, cyr)
-    return "".join(LAT2CYR_1.get(ch, ch) for ch in s)
 
 
 def nearest_town(lat, lon, max_km=8.0):
@@ -288,7 +282,7 @@ def gen_entity(df, rng, n_total, used_ids):
     return out
 
 
-def gen_spatial(df, rng, n_total):
+def gen_spatial(df, rng, n_total, skip=None):
     combos = []
     for city in MAIN_CITIES:
         lat0, lon0 = CITIES[city][:2]
@@ -296,7 +290,7 @@ def gen_spatial(df, rng, n_total):
         for word, pred in SPATIAL_INTENTS.items():
             r = rng.choice([1.0, 1.5, 2.0])
             ids = df.id[pred(df).to_numpy() & (dist <= r)].tolist()
-            if 1 <= len(ids) <= 40:
+            if 1 <= len(ids) <= 40 and not (skip and skip(("spatial_category", city, word, ()), ids)):
                 combos.append((city, word, r, ids))
     rng.shuffle(combos)
     per_city = n_total // len(MAIN_CITIES)
@@ -312,7 +306,7 @@ def gen_spatial(df, rng, n_total):
     return out
 
 
-def gen_descriptive(df, rng, n_total):
+def gen_descriptive(df, rng, n_total, skip=None):
     parsed = df.filters.map(lambda s: json.loads(s) if isinstance(s, str) else {})
     feat_mask = {name: np.array([pred(f, oh) for f, oh in zip(parsed, df.opening_hours)])
                  for name, (pred, _) in FEATURES.items()}
@@ -330,7 +324,7 @@ def gen_descriptive(df, rng, n_total):
                 for f in fs:
                     m &= feat_mask[f]
                 ids = df.id[m].tolist()
-                if 1 <= len(ids) <= 25:
+                if 1 <= len(ids) <= 25 and not (skip and skip(("descriptive", city, cat, fs), ids)):
                     combos.append((city, cat, fs, ids))
     rng.shuffle(combos)
     out, seen_cat_feat, used_cities = [], set(), {}
@@ -348,7 +342,7 @@ def gen_descriptive(df, rng, n_total):
     return out
 
 
-def gen_cross_lingual(df, rng, n_total, used_ids):
+def gen_cross_lingual(df, rng, n_total, used_ids, skip=None):
     n_en, n_cyr_ent = n_total // 2, n_total // 4
     n_cyr_cat = n_total - n_en - n_cyr_ent
     out = []
@@ -360,7 +354,7 @@ def gen_cross_lingual(df, rng, n_total, used_ids):
         for p in places:
             dist = haversine_km(df.lat.to_numpy(), df.lon.to_numpy(), *TOWNS[p][:2])
             ids = df.id[pred(df).to_numpy() & (dist <= radius)].tolist()
-            if 1 <= len(ids) <= 40:
+            if 1 <= len(ids) <= 40 and not (skip and skip(("cross_lingual", p, label, ()), ids)):
                 combos.append((label, p, urban, ids))
     rng.shuffle(combos)
     seen = set()
@@ -394,7 +388,7 @@ def gen_cross_lingual(df, rng, n_total, used_ids):
         for city in MAIN_CITIES:
             dist = haversine_km(df.lat.to_numpy(), df.lon.to_numpy(), *CITIES[city][:2])
             ids = df.id[(df.primary_category == cat).to_numpy() & (dist <= CITY_RADIUS_KM)].tolist()
-            if 1 <= len(ids) <= 40:
+            if 1 <= len(ids) <= 40 and not (skip and skip(("cross_lingual", city, word, ()), ids)):
                 combos.append((word, city, ids))
     rng.shuffle(combos)
     seen = set()

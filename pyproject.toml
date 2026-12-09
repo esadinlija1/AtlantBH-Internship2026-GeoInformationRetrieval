@@ -30,4 +30,9 @@ build-backend = "uv_build"
 dev = [
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.5",
+    "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "src/geoir/query"]
+addopts = "--doctest-modules --import-mode=importlib"
