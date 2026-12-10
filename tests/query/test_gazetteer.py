@@ -1,39 +1,16 @@
 """Gazetteer tests.
 
-Most tests use a small hand-made gazetteer (no data needed). The `real` tests load data/processed/pois_clean.parquet
-and are skipped when it is missing (data/ is not in git).
+Most tests use the small hand-made gazetteer `gaz`; the `real` tests load data/processed/pois_clean.parquet and
+are skipped when it is missing. Both fixtures are in conftest.py.
 """
 import dataclasses
 
 import pytest
 
 from geoir.query import normalize_query
-from geoir.query.gazetteer import (CURATED_MICROLOCATIONS, DEFAULT_PARQUET, CityGazetteer, GazetteerResult,
-                                   LocationEntry, ResolvedLocation, city, clean_place_name, generate_case_variants,
-                                   micro)
+from geoir.query.gazetteer import (CityGazetteer, GazetteerResult, LocationEntry, ResolvedLocation, city,
+                                   clean_place_name, generate_case_variants)
 from geoir.query.normalize import fold_diacritics
-
-ENTRIES = [
-    *CURATED_MICROLOCATIONS,
-    city("Sarajevo", 43.8563, 18.4131), city("Istočno Sarajevo", 43.8203, 18.3540), city("Mostar", 43.3438, 17.8078),
-    city("Banja Luka", 44.7722, 17.1910), city("Široki Brijeg", 43.3830, 17.5940), city("Gradiška", 45.1450, 17.2540),
-    city("Goražde", 43.6680, 18.9760), city("Tuzla", 44.5384, 18.6763), city("Zenica", 44.2034, 17.9077),
-    city("Hadžići", 43.8230, 18.2020), city("Žepče", 44.4260, 18.0380), city("Novi Grad", 45.0490, 16.3780),
-    city("Grad", 44.0000, 17.0000), city("Brijeg", 43.5000, 17.5000), city("Bihać", 44.8169, 15.8708),
-    city("Lukavac", 44.5420, 18.5260), city("Brčko", 44.8726, 18.8098), city("Pale", 43.8170, 18.5690),
-]
-
-
-@pytest.fixture(scope="module")
-def gaz():
-    return CityGazetteer.from_entries(ENTRIES)
-
-
-@pytest.fixture(scope="module")
-def real():
-    if not DEFAULT_PARQUET.exists():
-        pytest.skip("data/processed/pois_clean.parquet not available")
-    return CityGazetteer.from_parquet()
 
 
 # --------------------------------------------------------------------------- case forms
@@ -96,14 +73,14 @@ def test_grammatical_cases(gaz, query, name, matched):
     r = gaz.extract(query)
     assert r.location is not None and r.location.canonical_name == name
     assert r.location.matched_text == matched
-    assert r.location.level == "city" and r.location.default_radius_km == 5.0
+    assert r.location.default_radius_km == 5.0
 
 
 # --------------------------------------------------------------------------- input without diacritics
 @pytest.mark.parametrize("query, name, rest", [
     ("kafic u hadzicima", "Hadžići", "kafic"),
     ("apoteka u zepcu", "Žepče", "apoteka"),
-    ("pekara na bascarsiji", "Baščaršija", "pekara"),
+    ("cevapi na ilidzi", "Ilidža", "cevapi"),
     ("hotel u sirokom brijegu", "Široki Brijeg", "hotel"),
     ("Banjaluka centar grada", "Banja Luka", "centar grada"),
 ])
@@ -113,40 +90,14 @@ def test_ascii_input(gaz, query, name, rest):
     assert r.clean == rest
 
 
-# --------------------------------------------------------------------------- microlocations
-def test_microlocation(gaz):
-    r = gaz.extract("pita na Skenderiji")
-    loc = r.location
-    assert (loc.canonical_name, loc.level, loc.parent_city, loc.default_radius_km) == \
-        ("Skenderija", "microlocation", "Sarajevo", 1.2)
-    assert r.clean == "pita"
-
-
-def test_microlocation_with_its_city(gaz):
-    r = gaz.extract("pekara na Grbavici u Sarajevu")
-    assert r.location.canonical_name == "Grbavica"
-    assert r.clean == "pekara"                                    # both places and both prepositions removed
-
-
-def test_microlocation_of_another_city_is_ignored(gaz):
+# --------------------------------------------------------------------------- neighbourhood words stay in the text
+def test_neighbourhood_words_are_not_locations(gaz):
     r = gaz.extract("kafić u centru Tuzle")
     assert r.location.canonical_name == "Tuzla"
     assert r.clean == "kafić u centru"
-
-
-@pytest.mark.parametrize("query, name", [
-    ("ćevapi na Ilidži", "Ilidža"), ("stan na Alipašinom Polju", "Alipašino Polje"),
-    ("apoteka na Marijin Dvoru", "Marijin Dvor"), ("teretana na Boriku", "Borik"),
-    ("kafić u centru Sarajeva", "Centar"), ("pekara na Koševu", "Koševo"), ("pijaca na Stupu", "Stup"),
-])
-def test_curated_microlocations(gaz, query, name):
-    assert gaz.extract(query).location.canonical_name == name
-
-
-def test_centar_needs_a_preposition(gaz):
-    r = gaz.extract("tržni centar")
-    assert r.location is None and r.clean == "tržni centar"
-    assert gaz.extract("kafić u centru").location.canonical_name == "Centar"
+    r = gaz.extract("pita na Skenderiji")
+    assert r.location is None and r.clean == "pita na skenderiji"
+    assert gaz.extract("tržni centar").location is None
 
 
 # --------------------------------------------------------------------------- longest match
@@ -230,7 +181,7 @@ def test_cyrillic_and_normalized_query_input(gaz):
 
 
 def test_resolved_location_fields(gaz):
-    loc = gaz.extract("pita na Skenderiji").location
+    loc = gaz.extract("pita u Sarajevu").location
     assert isinstance(loc, ResolvedLocation)
     assert {f.name for f in dataclasses.fields(loc)} == {f.name for f in dataclasses.fields(LocationEntry)} | {"matched_text"}
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -241,8 +192,8 @@ def test_first_entry_wins_and_nominative_beats_inflected_form():
     a, b = city("Pala", 1.0, 1.0), city("Pale", 2.0, 2.0)          # "pala" is also a form of "Pale"
     gaz = CityGazetteer.from_entries([b, a])
     assert gaz.lookup("Pala") == a and gaz.lookup("Pale") == b
-    gaz2 = CityGazetteer.from_entries([city("X", 0, 0), micro("x", "X", 1, 1)])
-    assert gaz2.lookup("x").level == "city"
+    gaz2 = CityGazetteer.from_entries([city("X", 0, 0), city("x", 1, 1)])
+    assert gaz2.lookup("x").lat == 0
 
 
 # --------------------------------------------------------------------------- parquet helpers
@@ -255,21 +206,21 @@ def test_clean_place_name(raw, name):
     assert clean_place_name(raw) == name
 
 
-def test_from_parquet_with_microlocation_column(tmp_path):
+def test_from_parquet(tmp_path):
     import pandas as pd
-    rows = ([("Mostar", None, 43.34, 17.80)] * 5 + [("Mostar", "Luka", 43.35, 17.81)] * 3
-            + [("Mostar", "Cernica", 43.343, 17.812)] * 3 + [(None, "Zahum", 43.33, 17.79)] * 2
-            + [("Grad Mostar", None, 43.341, 17.805), ("78000", None, 0.0, 0.0), ("Jezero", None, 44.0, 17.0)])
-    df = pd.DataFrame(rows, columns=["city", "suburb", "lat", "lon"]).assign(nlp_text="never read")
+    rows = ([("Mostar", "Cernica", "Rondo", 43.34, 17.80)] * 5 + [(None, "Luka", None, 43.35, 17.81)]
+            + [("Grad Mostar", None, None, 43.341, 17.805), ("78000", None, None, 0.0, 0.0),
+               ("Jezero", None, None, 44.0, 17.0)])
+    df = pd.DataFrame(rows, columns=["city", "settlement", "suburb", "lat", "lon"]).assign(nlp_text="never read")
     path = tmp_path / "pois.parquet"
     df.to_parquet(path)
-    gaz = CityGazetteer.from_parquet(path, include_curated=False,
-                                     extra_microlocations=[micro("Rondo", "Mostar", 43.345, 17.80)])
+    gaz = CityGazetteer.from_parquet(path)
     names = {e.canonical_name: e for e in gaz.entries}
-    assert set(names) == {"Mostar", "Cernica", "Rondo"}    # "Luka" is ambiguous, Zahum < 3 POIs, Jezero ambiguous
-    assert names["Mostar"].lat == pytest.approx(43.342)      # median of all 12 Mostar rows ("Grad Mostar" merged)
-    assert names["Cernica"].level == "microlocation" and names["Cernica"].parent_city == "Mostar"
-    assert gaz.extract("pekara na Cernici").location.default_radius_km == 1.2
+    # settlement names become cities too; "Luka" and "Jezero" are ambiguous, "78000" is not a name,
+    # and other columns ("suburb") are never read
+    assert set(names) == {"Mostar", "Cernica"}
+    assert names["Mostar"].lat == pytest.approx(43.34)       # median of all 6 Mostar rows ("Grad Mostar" merged)
+    assert gaz.extract("pekara u Cernici").location.default_radius_km == 5.0
 
 
 # --------------------------------------------------------------------------- real data
@@ -277,8 +228,8 @@ def test_from_parquet_with_microlocation_column(tmp_path):
     ("u Mostaru", "Mostar", ""), ("iz Sarajeva", "Sarajevo", ""), ("u Banjoj Luci", "Banja Luka", ""),
     ("u Banja Luci", "Banja Luka", ""), ("u Širokom Brijegu", "Široki Brijeg", ""), ("u Gradišci", "Gradiška", ""),
     ("u Goraždu", "Goražde", ""), ("u Tuzli", "Tuzla", ""), ("kafic u hadzicima", "Hadžići", "kafic"),
-    ("apoteka u zepcu", "Žepče", "apoteka"), ("pekara na bascarsiji", "Baščaršija", "pekara"),
-    ("pita na Skenderiji", "Skenderija", "pita"), ("hotel u Istočnom Sarajevu", "Istočno Sarajevo", "hotel"),
+    ("apoteka u zepcu", "Žepče", "apoteka"), ("ćevapi na Ilidži", "Ilidža", "ćevapi"),
+    ("hotel u Istočnom Sarajevu", "Istočno Sarajevo", "hotel"),
     ("restoran u Zenici", "Zenica", "restoran"), ("Farma u općini Glamoč", "Glamoč", "farma"),
     ("gdje da napunim elektrićno vozilo Olovo", "Olovo", "gdje da napunim elektrićno vozilo"),
 ])
@@ -298,6 +249,6 @@ def test_real_gazetteer_contents(real):
     assert {"Sarajevo", "Banja Luka", "Mostar", "Tuzla", "Brčko"} <= names
     assert "Banjaluka" not in names and "Brcko" not in names     # spellings merged, diacritics preferred
     sarajevo = next(e for e in real.entries if e.canonical_name == "Sarajevo")
-    assert sarajevo.level == "city" and abs(sarajevo.lat - 43.86) < 0.05 and abs(sarajevo.lon - 18.41) < 0.07
-    ilidza = [e for e in real.entries if e.canonical_name == "Ilidža"]
-    assert real.lookup("Ilidža").level == "microlocation" and ilidza
+    assert abs(sarajevo.lat - 43.86) < 0.05 and abs(sarajevo.lon - 18.41) < 0.07
+    assert real.lookup("Ilidža").canonical_name == "Ilidža"              # municipality, matched as a city
+    assert real.extract("pita na Skenderiji").location is None           # neighbourhoods are not in the gazetteer
