@@ -1,28 +1,23 @@
-"""Deterministic gazetteer: find a city or microlocation in a query and remove it from the text.
+"""Deterministic gazetteer: find a city in a query and remove it from the text.
 
-    >>> gaz = CityGazetteer.from_entries([city("Banja Luka", 44.77, 17.19), micro("Borik", "Banja Luka", 44.77, 17.20)])
-    >>> r = gaz.extract("Pekara na Boriku u Banjoj Luci")
-    >>> r.location.canonical_name, r.location.level, r.location.parent_city, r.clean
-    ('Borik', 'microlocation', 'Banja Luka', 'pekara')
-
-An administrative word in between ("u općini Glamoč", "u gradu Mostaru") goes too.
+    >>> gaz = CityGazetteer.from_entries([city("Banja Luka", 44.77, 17.19), city("Mostar", 43.34, 17.81)])
+    >>> r = gaz.extract("Pekara u Banjoj Luci")
+    >>> r.location.canonical_name, r.location.matched_text, r.clean
+    ('Banja Luka', 'banjoj luci', 'pekara')
 
 Names are matched in their Bosnian case forms (`generate_case_variants`: "Mostar", "Mostara", "Mostaru",
 "Mostarom", ...), with or without diacritics, as whole words, longest phrase first ("Istočno Sarajevo" before
-"Sarajevo"). The matched name and a location preposition right before it ("u", "na", "iz", ...) are removed.
+"Sarajevo"). The matched name and a location preposition right before it ("u", "na", "iz", ...) are removed;
+an administrative word in between ("u općini Glamoč", "u gradu Mostaru") goes too.
 
-Which match becomes the location:
-* a microlocation wins over a city when the query names no city, or names its parent city
-  ("na Skenderiji u Sarajevu" -> Skenderija; both names are removed);
-* a microlocation whose parent is not among the named cities is ignored ("u centru Tuzle" -> Tuzla);
-* otherwise the longest city match wins, the earliest on ties.
+When the query names several cities, the longest match becomes the location, the earliest on ties; the other
+names stay in the text.
 
 `clean` may end up empty when the query was only a place ("u Mostaru"); deciding what to search then is left to
 the caller (the query parser).
 
 `from_parquet` reads only location columns (never `nlp_text`): `city` and, when present, `settlement` and
-`municipality` (with "Grad"/"Općina"/"Opština"/"MZ" prefixes stripped) give cities; any suburb / neighbourhood /
-quarter column gives microlocations (>= 3 POIs). A curated list of well-known neighbourhoods is always added.
+`municipality`, with "Grad"/"Općina"/"Opština"/"MZ" prefixes stripped.
 """
 from __future__ import annotations
 
@@ -30,12 +25,11 @@ import itertools
 import re
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Sequence
 
 from geoir.query.normalize import NormalizedQuery, fold_diacritics, normalize_query
 
 CITY_RADIUS_KM = 5.0
-MICRO_RADIUS_KM = 1.2
 DEFAULT_PARQUET = Path(__file__).resolve().parents[3] / "data" / "processed" / "pois_clean.parquet"
 
 LOCATION_PREPOSITIONS = frozenset({"u", "na", "iz", "oko", "blizu", "kod", "pored", "za", "in", "near", "at"})
@@ -46,8 +40,6 @@ ADMIN_WORDS = frozenset({
 })
 # columns read by from_parquet, in priority order (a name already taken by an earlier column is not added again)
 CITY_COLUMNS = ("city", "settlement", "municipality")
-MICRO_COLUMNS = ("suburb", "neighbourhood", "neighborhood", "quarter", "city_district", "district",
-                 "addr:suburb", "addr:neighbourhood", "addr:quarter")
 ADMIN_PREFIX = re.compile(r"^(?:grad|op[cćč]ina|op[sš]tina|mz|mjesna zajednica)\s+", re.IGNORECASE)
 # place names that are also everyday words; taking them as locations would eat query words
 # ("jezero" = lake, "turbe" = tomb, "bijela" = white, "janje" = lamb, "središte" = centre, ...)
@@ -56,15 +48,11 @@ AMBIGUOUS_NAMES = frozenset({
     "bok", "trn", "prud", "kamenica", "janja", "becko", "srediste", "dijelovi", "novo selo", "crkvina", "polje",
     "most", "luka", "grad", "selo", "centar",
 })
-# names that count as a location only right after a location preposition: "u centru" yes, "tržni centar" no
-NEEDS_PREPOSITION = frozenset({"centar"})
 
 
 @dataclass(frozen=True)
 class LocationEntry:
     canonical_name: str
-    level: Literal["city", "microlocation"]
-    parent_city: str
     lat: float
     lon: float
     default_radius_km: float
@@ -83,36 +71,7 @@ class GazetteerResult:
 
 
 def city(name: str, lat: float, lon: float, radius_km: float = CITY_RADIUS_KM) -> LocationEntry:
-    return LocationEntry(name, "city", name, lat, lon, radius_km)
-
-
-def micro(name: str, parent_city: str, lat: float, lon: float, radius_km: float = MICRO_RADIUS_KM) -> LocationEntry:
-    return LocationEntry(name, "microlocation", parent_city, lat, lon, radius_km)
-
-
-# Coordinates: median of POIs whose primary_name contains the neighbourhood name (pois_clean.parquet, 3-22 POIs
-# each); Centar (Sarajevo) is the Ferhadija / Titova area.
-CURATED_MICROLOCATIONS: tuple[LocationEntry, ...] = (
-    micro("Baščaršija", "Sarajevo", 43.8600, 18.4313),
-    micro("Skenderija", "Sarajevo", 43.8559, 18.4139),
-    micro("Grbavica", "Sarajevo", 43.8506, 18.3945),
-    micro("Marijin Dvor", "Sarajevo", 43.8563, 18.4086),
-    micro("Ilidža", "Sarajevo", 43.8298, 18.3082),
-    micro("Dobrinja", "Sarajevo", 43.8291, 18.3462),
-    micro("Otoka", "Sarajevo", 43.8482, 18.3665),
-    micro("Alipašino Polje", "Sarajevo", 43.8473, 18.3502),
-    micro("Mejtaš", "Sarajevo", 43.8615, 18.4204),
-    micro("Bistrik", "Sarajevo", 43.8535, 18.4335),
-    micro("Koševo", "Sarajevo", 43.8696, 18.4066),
-    micro("Pofalići", "Sarajevo", 43.8597, 18.3894),
-    micro("Vogošća", "Sarajevo", 43.9004, 18.3443),
-    micro("Stup", "Sarajevo", 43.8443, 18.3262),
-    micro("Centar", "Sarajevo", 43.8590, 18.4200),
-    micro("Borik", "Banja Luka", 44.7715, 17.2044),
-    micro("Starčevica", "Banja Luka", 44.7628, 17.2035),
-    micro("Obilićevo", "Banja Luka", 44.7644, 17.1926),
-    micro("Slatina", "Tuzla", 44.5406, 18.6686),
-)
+    return LocationEntry(name, lat, lon, radius_km)
 
 
 # --------------------------------------------------------------------------------------------- case forms
@@ -239,40 +198,23 @@ class CityGazetteer:
         return cls(index, entries)
 
     @classmethod
-    def from_parquet(cls, parquet_path: Path = DEFAULT_PARQUET, extra_microlocations: Sequence[LocationEntry] = (),
-                     *, min_city_pois: int = 1, min_micro_pois: int = 3,
-                     include_curated: bool = True) -> "CityGazetteer":
+    def from_parquet(cls, parquet_path: Path = DEFAULT_PARQUET, *, min_city_pois: int = 1) -> "CityGazetteer":
         import pandas as pd
         import pyarrow.parquet as pq
 
         available = set(pq.read_schema(parquet_path).names)
         city_cols = [c for c in CITY_COLUMNS if c in available]
-        micro_cols = [c for c in MICRO_COLUMNS if c in available]
-        df = pd.read_parquet(parquet_path, columns=["lat", "lon", *city_cols, *micro_cols])   # never nlp_text
+        df = pd.read_parquet(parquet_path, columns=["lat", "lon", *city_cols])   # never nlp_text
         df = df.dropna(subset=["lat", "lon"])
 
         cities: list[LocationEntry] = []
         taken: set[str] = set()
         for col in city_cols:
-            groups = _group_places(df, col, min_city_pois)
-            for key, name, lat, lon, _ in groups:
+            for key, name, lat, lon in _group_places(df, col, min_city_pois):
                 if key not in taken:
                     taken.add(key)
                     cities.append(city(name, lat, lon))
-
-        micros = list(extra_microlocations) + (list(CURATED_MICROLOCATIONS) if include_curated else [])
-        micro_taken = {_place_key(m.canonical_name) for m in micros}
-        for col in micro_cols:
-            for key, name, lat, lon, rows in _group_places(df, col, min_micro_pois):
-                if key in micro_taken:
-                    continue
-                micro_taken.add(key)
-                parent = _parent_city(rows, city_cols, cities, lat, lon)
-                if parent:
-                    micros.append(micro(name, parent, lat, lon))
-
-        # microlocations first: "Ilidža" / "Vogošća" are curated as Sarajevo neighbourhoods
-        return cls.from_entries([*micros, *cities])
+        return cls.from_entries(cities)
 
     # ----------------------------------------------------------------------------------------- matching
     def _matches(self, folded_tokens: list[str]) -> list[_Match]:
@@ -281,9 +223,6 @@ class CityGazetteer:
             for n in range(1, min(self._max_words, len(folded_tokens) - i) + 1):
                 entry = self._index.get(tuple(folded_tokens[i:i + n]))
                 if entry is None:
-                    continue
-                if _place_key(entry.canonical_name) in NEEDS_PREPOSITION and \
-                        (i == 0 or folded_tokens[i - 1] not in LOCATION_PREPOSITIONS):
                     continue
                 found.append(_Match(i, i + n, entry, len(" ".join(folded_tokens[i:i + n]))))
         # longest phrase first, then leftmost; keep non-overlapping
@@ -300,30 +239,17 @@ class CityGazetteer:
         tokens = clean.split()
         folded = [fold_diacritics(t) for t in tokens]
         matches = self._matches(folded)
-
-        cities = [m for m in matches if m.entry.level == "city"]
-        city_names = {m.entry.canonical_name for m in cities}
-        micros = [m for m in matches if m.entry.level == "microlocation"
-                  and (not cities or m.entry.parent_city in city_names)]
-        pick = lambda ms: min(ms, key=lambda m: (-m.chars, m.start))
-        if micros:
-            best = pick(micros)
-            remove = [best] + [m for m in cities if m.entry.canonical_name == best.entry.parent_city]
-        elif cities:
-            best = pick(cities)
-            remove = [best]
-        else:
+        if not matches:
             return GazetteerResult(location=None, clean=clean, folded=fold_diacritics(clean))
 
-        drop: set[int] = set()
-        for m in sorted(remove, key=lambda m: m.start):
-            drop.update(range(m.start, m.stop))
-            i = m.start - 1
-            if i >= 0 and folded[i] in ADMIN_WORDS and i not in drop:
-                drop.add(i)
-                i -= 1
-            if i >= 0 and folded[i] in LOCATION_PREPOSITIONS and i not in drop:
-                drop.add(i)
+        best = min(matches, key=lambda m: (-m.chars, m.start))   # longest match, earliest on ties
+        drop = set(range(best.start, best.stop))
+        i = best.start - 1
+        if i >= 0 and folded[i] in ADMIN_WORDS:
+            drop.add(i)
+            i -= 1
+        if i >= 0 and folded[i] in LOCATION_PREPOSITIONS:
+            drop.add(i)
         rest = " ".join(t for i, t in enumerate(tokens) if i not in drop)
         e = best.entry
         location = ResolvedLocation(**{f.name: getattr(e, f.name) for f in fields(LocationEntry)},
@@ -353,7 +279,7 @@ def clean_place_name(raw) -> str | None:
 
 
 def _group_places(df, col: str, min_pois: int):
-    """[(key, display name, median lat, median lon, rows)] for one column, most POIs first; ambiguous names skipped."""
+    """[(key, display name, median lat, median lon)] for one column, most POIs first; ambiguous names skipped."""
     names = df[col].map(clean_place_name)
     keys = names.map(lambda n: _place_key(n) if isinstance(n, str) else None)
     sub = df.assign(place_name=names, place_key=keys).dropna(subset=["place_key"])
@@ -366,21 +292,6 @@ def _group_places(df, col: str, min_pois: int):
         # spelling: prefer one with diacritics and in title case, then the most frequent
         name = max(counts.index, key=lambda n: (any(ord(c) > 127 for c in n), n[:1].isupper() and not n.isupper(),
                                                 counts[n], n))
-        out.append((key, name, round(float(rows.lat.median()), 5), round(float(rows.lon.median()), 5), rows))
-    out.sort(key=lambda t: (-len(t[4]), t[0]))
-    return out
-
-
-def _parent_city(rows, city_cols, cities: list[LocationEntry], lat: float, lon: float) -> str | None:
-    for col in city_cols:                                     # most common city of the neighbourhood's POIs
-        names = rows[col].map(clean_place_name).dropna()
-        if len(names):
-            key = _place_key(names.value_counts().index[0])
-            for c in cities:
-                if _place_key(c.canonical_name) == key:
-                    return c.canonical_name
-    if not cities:
-        return None
-    from math import cos, radians
-    nearest = min(cities, key=lambda c: (c.lat - lat) ** 2 + ((c.lon - lon) * cos(radians(lat))) ** 2)
-    return nearest.canonical_name
+        out.append((len(rows), key, name, round(float(rows.lat.median()), 5), round(float(rows.lon.median()), 5)))
+    out.sort(key=lambda t: (-t[0], t[1]))
+    return [t[1:] for t in out]
