@@ -157,7 +157,9 @@ GeoIR/
 ### `src/geoir/data/extract.py`
 
 - **Input:** `data/raw/bih.osm.pbf`, downloaded automatically if missing.
-- **Output:** `data/interim/pois.parquet`, a GeoDataFrame from `pyrosm.OSM(...).get_pois()` with default settings. It also prints the POI count, the counts per `osm_type` and the bounding box.
+- **Output:** `data/interim/pois_extended.parquet`, a GeoDataFrame from `pyrosm.OSM(...).get_pois()` with the project's category filter (`CUSTOM_FILTER`) and extra attributes (`EXTRA_ATTRIBUTES`). It also prints the POI count, the counts per `osm_type` and the bounding box.
+- **Output:** `data/interim/boundaries.parquet`, the administrative boundaries (`get_boundaries(boundary_type="administrative")`, all admin levels), used by `prepare.py` for the location columns.
+- `data/interim/pois.parquet` (default pyrosm filter, used by `eda.ipynb`) is no longer written by this script.
 - **Run** from the project root, because the paths are relative to the current directory:
 
   Windows (PowerShell):
@@ -170,6 +172,31 @@ GeoIR/
 
   ```bash
   uv run python src/geoir/data/extract.py
+  ```
+
+### `src/geoir/data/dedup.py`
+
+- **Input:** `data/interim/pois_extended.parquet` from `extract.py`.
+- **Output:** `data/interim/pois_dedup.parquet`, the same columns without duplicates, plus `merged_ids` (ids merged into each row). With `--reports <folder>` it also writes one CSV per step (merges and pairs for review).
+- **What it does:** steps 1.1-1.7 of `embedding_data_preparation.ipynb`: same geometry with identical or compatible content, point inside or near a polygon with the same name and category, shared `wikidata` id, shared phone/website, and a report of near-duplicates (nothing dropped).
+- **Run** from the project root:
+
+  ```bash
+  uv run python -m geoir.data.dedup
+  ```
+
+### `src/geoir/data/prepare.py`
+
+- **Input:** `data/interim/pois_dedup.parquet` from `dedup.py` and `data/interim/boundaries.parquet` from `extract.py`.
+- **Output:** `data/processed/pois_v3.parquet` (the search table) and `data/processed/pois_v3_embeddings.npy` (one `intfloat/multilingual-e5-base` vector per row, same row order). `--no-embeddings` writes the table only.
+- **What it does:** section 2 of `embedding_data_preparation.ipynb`, with these changes from `pois_v2`:
+  - location only in columns: `entity`, `canton` and `city` (OSM `addr:city` when present, otherwise the admin unit that contains the POI; `city_source` says which). No address or admin names in `nlp_text`;
+  - `filters` is a JSON object with every attribute tag whose value is yes/no or an OSM refinement of it (`internet_access=wlan`, `smoking=outside`, `wheelchair=limited`, `takeaway=only`, `access=customers`, ...);
+  - `nlp_text` (name, aliases, categories, key tags, positive features) is normalized with `geoir.query.normalize.normalize_query`, the same normalization as queries.
+- **Run** from the project root (the embeddings take a while on CPU):
+
+  ```bash
+  uv run python -m geoir.data.prepare
   ```
 
 ### `notebooks/eda.ipynb`
@@ -190,8 +217,12 @@ GeoIR/
 ## Pipeline / execution order
 
 1. `uv sync`
-2. `uv run python src/geoir/data/extract.py`: download the PBF, verify the md5 and write `data/interim/pois.parquet`.
-3. `notebooks/eda.ipynb`: attribute analysis.
+2. `uv run python src/geoir/data/extract.py`: download the PBF, verify the md5 and write `data/interim/pois_extended.parquet` and `data/interim/boundaries.parquet`.
+3. `uv run python -m geoir.data.dedup`: remove duplicates and write `data/interim/pois_dedup.parquet`.
+4. `uv run python -m geoir.data.prepare`: build `data/processed/pois_v3.parquet` and its embeddings.
+5. `notebooks/eda.ipynb`: attribute analysis.
+
+Tests: `uv run pytest` (query parser in `tests/query`, data pipeline in `tests/data`).
 
 ## Planned steps (not implemented)
 
