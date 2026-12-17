@@ -1,0 +1,68 @@
+"""Unit tests of geoir.eval.evaluate on the hand-made retriever from tests/retrieval."""
+import json
+
+import pandas as pd
+import pytest
+
+from geoir.eval.evaluate import compare_modes, evaluate_retriever, load_eval_queries, main
+
+QUERIES = [
+    {"query": "kafić u Mostaru", "relevant_ids": [31], "category": "spatial"},          # merged id of POI 3
+    {"query": "apoteka 24/7", "relevant_ids": [4], "category": "descriptive", "tags": ["24/7"]},
+    {"query": "restoran", "relevant_ids": [999]},                                         # not in the table
+]
+
+
+def write(tmp_path, data, name="q.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_load_accepts_relevant_and_expected_ids(tmp_path):
+    path = write(tmp_path, [{"query": "a", "relevant_ids": [1]},
+                            {"query_id": "x", "query": "b", "expected_ids": [2, 3], "type": "entity", "tags": "t"}])
+    qs = load_eval_queries(path)
+    assert [q["query_id"] for q in qs] == ["0", "x"]
+    assert qs[1]["relevant_ids"] == [2, 3] and qs[1]["category"] == "entity" and qs[1]["tags"] == ["t"]
+    assert load_eval_queries(write(tmp_path, {"queries": [{"query": "a", "relevant_ids": 7}]}, "w.json"))[0][
+        "relevant_ids"] == [7]
+
+
+def test_load_rejects_queries_without_labels(tmp_path):
+    with pytest.raises(ValueError, match="relevant_ids"):
+        load_eval_queries(write(tmp_path, [{"query": "a"}]))
+
+
+def test_evaluate_report(toy_retriever):
+    qs = [{**q, "query_id": str(i), "tags": q.get("tags", [])} for i, q in enumerate(QUERIES)]
+    report = evaluate_retriever(toy_retriever, qs, mode="bm25", ks=(1, 5))
+    pq = report.per_query
+    assert list(pq["Hit@1"]) == [1.0, 1.0, 0.0]                 # merged id 31 counts as finding POI 3
+    assert list(pq["relevant_missing"]) == [0, 0, 1]
+    assert pq.loc[0, "city"] == "Mostar" and pq.loc[1, "n_filters"] == 1
+    assert report.summary["Hit@1"] == pytest.approx(2 / 3) and report.summary["n_queries"] == 3
+    assert report.summary["relevant_missing_from_table"] == 1
+    s = report.by_slice
+    assert {"all", "with_city", "without_city", "with_filters", "without_filters", "category:spatial",
+            "tag:24/7"} <= set(s.index)
+    assert s.loc["with_city", "n"] == 1 and s.loc["without_filters", "Hit@5"] == 0.5
+    json.dumps(report.to_dict())
+
+
+def test_compare_modes(toy_retriever):
+    table, reports = compare_modes(toy_retriever, [{**q, "query_id": "q", "tags": []} for q in QUERIES[:2]],
+                                   ks=(1, 5))
+    assert list(table.index) == ["bm25", "semantic", "hybrid"] and set(reports) == set(table.index)
+    assert isinstance(table, pd.DataFrame) and "NDCG@5" in table.columns
+
+
+def test_cli_bm25_writes_json(tmp_path, capsys, toy_table):
+    dataset = tmp_path / "pois.parquet"
+    toy_table.to_parquet(dataset)
+    out = tmp_path / "report.json"
+    main(["--queries", str(write(tmp_path, QUERIES)), "--dataset", str(dataset), "--embeddings",
+          str(tmp_path / "missing.npy"), "--mode", "bm25", "--ks", "1", "5", "--out-json", str(out)])
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert set(payload["reports"]) == {"bm25"} and payload["reports"]["bm25"]["summary"]["n_queries"] == 3
+    assert "=== summary ===" in capsys.readouterr().out

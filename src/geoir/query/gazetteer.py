@@ -205,7 +205,13 @@ class CityGazetteer:
         available = set(pq.read_schema(parquet_path).names)
         city_cols = [c for c in CITY_COLUMNS if c in available]
         df = pd.read_parquet(parquet_path, columns=["lat", "lon", *city_cols])   # never nlp_text
-        df = df.dropna(subset=["lat", "lon"])
+        return cls.from_frame(df, min_city_pois=min_city_pois)
+
+    @classmethod
+    def from_frame(cls, df, *, min_city_pois: int = 1) -> "CityGazetteer":
+        """Cities from an in-memory table with `lat`, `lon` and any of CITY_COLUMNS (e.g. a loaded pois_v3)."""
+        city_cols = [c for c in CITY_COLUMNS if c in df.columns]
+        df = df[["lat", "lon", *city_cols]].dropna(subset=["lat", "lon"])
 
         cities: list[LocationEntry] = []
         taken: set[str] = set()
@@ -258,9 +264,20 @@ class CityGazetteer:
 
 
 # --------------------------------------------------------------------------------------------- parquet helpers
-def _place_key(name: str) -> str:
+def place_key(name: str) -> str:
     """Grouping key: folded, letters only ("Banjaluka" == "Banja Luka", "Brcko" == "Brčko")."""
     return re.sub(r"[^a-z]", "", _fold(name)) if isinstance(name, str) else ""
+
+
+_place_key = place_key
+
+
+def preferred_spelling(counts: "pd.Series") -> str:
+    """The display spelling among variants of one place (`counts`: spelling -> number of POIs): one with
+    diacritics, then in title case, then the most frequent. geoir.data.prepare uses it for the `city` column, so
+    the table and the gazetteer spell every city the same way."""
+    return max(counts.index, key=lambda n: (any(ord(c) > 127 for c in n), n[:1].isupper() and not n.isupper(),
+                                            counts[n], n))
 
 
 def clean_place_name(raw) -> str | None:
@@ -288,10 +305,7 @@ def _group_places(df, col: str, min_pois: int):
     for key, rows in sub.groupby("place_key", sort=True):
         if len(rows) < min_pois or _fold(rows["place_name"].iloc[0]) in AMBIGUOUS_NAMES:
             continue
-        counts = rows["place_name"].value_counts()
-        # spelling: prefer one with diacritics and in title case, then the most frequent
-        name = max(counts.index, key=lambda n: (any(ord(c) > 127 for c in n), n[:1].isupper() and not n.isupper(),
-                                                counts[n], n))
+        name = preferred_spelling(rows["place_name"].value_counts())
         out.append((len(rows), key, name, round(float(rows.lat.median()), 5), round(float(rows.lon.median()), 5)))
     out.sort(key=lambda t: (-t[0], t[1]))
     return [t[1:] for t in out]

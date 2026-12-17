@@ -7,10 +7,11 @@ import pandas as pd
 import pytest
 from shapely.geometry import Point, box
 
-from geoir.data.prepare import (OUTPUT_COLUMNS, admin_units, bih_boundaries, build_table, category_of, contact_of,
+from geoir.data.prepare import (OUTPUT_COLUMNS, admin_units, bih_boundaries, build_table, category_of, clean_city_name,
+                                contact_of,
                                 embed, filters_of, is_filter_value, is_foreign, latin_admin_name,
                                 names_of, nlp_text_of, representative_points, resolve_city, to_latin)
-from geoir.query.normalize import normalize_query
+from geoir.query.normalize import normalize_query, tokenize_for_bm25
 
 
 # --------------------------------------------------------------------------- location helpers
@@ -78,14 +79,59 @@ def test_resolve_city_prefers_osm_then_level_6_then_level_7():
                           "municipality": ["Općina Centar", "Opština Pale", None, "Općina Ilijaš"]})
     osm = pd.Series([None, None, None, "Бања Лука"], dtype=object)
     city, source = resolve_city(osm, admin)
-    assert city.tolist() == ["Grad Sarajevo", "Opština Pale", None, "Banja Luka"]
+    assert city.tolist() == ["Sarajevo", "Pale", None, "Banja Luka"]          # cleaned like the gazetteer
     assert source.tolist() == ["spatial", "spatial", None, "osm"]
+
+
+
+def test_resolve_city_uses_brcko_distrikt_entity_only():
+    admin = pd.DataFrame({"city_unit": [None, None, None], "municipality": [None, None, None],
+                          "entity": ["Brčko distrikt Bosne i Hercegovine", "Republika Srpska",
+                                     "Federacija Bosne i Hercegovine"]})
+    city, source = resolve_city(pd.Series([None, None, None], dtype=object), admin)
+    assert city.tolist() == ["Brčko", None, None]
+    assert source.tolist() == ["spatial", None, None]
+
+@pytest.mark.parametrize("raw, city", [
+    ("Grad Mostar", "Mostar"), ("Općina Jajce", "Jajce"), ("Opština Pale (RS)", "Pale"), ("Općina Trnovo (FBiH)", "Trnovo"),
+    ("Grad Široki Brijeg", "Široki Brijeg"), ("Općina Hadžići", "Hadžići"), ("grad Tuzla", "Tuzla"),
+    ("Općina Centar Sarajevo", "Sarajevo"), ("Općina Novo Sarajevo", "Sarajevo"), ("Općina Stari Grad Sarajevo", "Sarajevo"),
+    ("Općina Novi Grad Sarajevo", "Sarajevo"), ("Grad Sarajevo", "Sarajevo"), ("Sarajevo, Trnovo", "Sarajevo"),
+    ("Grad Istočno Sarajevo", "Istočno Sarajevo"), ("Opština Istočno Novo Sarajevo", "Istočno Sarajevo"),
+    ("Općina Ilidža", "Ilidža"),                                     # Kanton Sarajevo, but not Grad Sarajevo
+    ("Novi Grad", "Novi Grad"), ("Stari Grad", "Stari Grad"), ("Gradačac", "Gradačac"),
+    ("Bosanska Gradiška", "Bosanska Gradiška"), ("Grad", "Grad"),
+    ("Општина Пале (РС) / Opština Pale (RS)", "Pale"), ("Град Бања Лука", "Banja Luka"),
+    ("71000", None), (None, None),
+])
+def test_clean_city_name(raw, city):
+    assert clean_city_name(raw) == city
+
+
+def test_resolve_city_unifies_spellings_of_one_place():
+    admin = pd.DataFrame({"city_unit": [None] * 6, "municipality": ["Općina Ilidža"] * 6})
+    osm = pd.Series(["Ilidza", "ILIDŽA", None, "Banjaluka", "Banja Luka", "Banja Luka"], dtype=object)
+    city, _ = resolve_city(osm, admin)
+    # diacritics and title case win; otherwise the most frequent spelling
+    assert city.tolist() == ["Ilidža", "Ilidža", "Ilidža", "Banja Luka", "Banja Luka", "Banja Luka"]
+
+
+def test_every_city_is_a_gazetteer_name():
+    """The city filter compares table cities with gazetteer names: every city (except the deliberately ambiguous
+    ones) must be exactly a canonical name of the gazetteer built from the table."""
+    from geoir.query.gazetteer import AMBIGUOUS_NAMES, CityGazetteer, _fold
+    osm = pd.Series(["Ilidza", "Сарајево", "Grad Mostar", None, "Opština Pale (RS)", "Most"], dtype=object)
+    admin = pd.DataFrame({"city_unit": ["Grad Sarajevo"] * 6, "municipality": [None] * 6})
+    city, _ = resolve_city(osm, admin)
+    frame = pd.DataFrame({"city": city, "lat": 43.8, "lon": 18.4})
+    names = {e.canonical_name for e in CityGazetteer.from_frame(frame).entries}
+    assert {c for c in city if _fold(c) not in AMBIGUOUS_NAMES} == names == {"Ilidza", "Sarajevo", "Mostar", "Pale"}
 
 
 # --------------------------------------------------------------------------- fields
 def test_names_of_collects_aliases_without_the_name():
     a = {"name": "Orac", "name:sr": "Орач", "alt_name": "Orač;ORAC", "name:en": "orac"}
-    assert names_of(a) == ("Orac", ["Орач", "Orač"])
+    assert names_of(a) == ("Orac", ["Orač"])                              # the Cyrillic alias is dropped
     assert names_of({"alt_name": "X"}) == (None, ["X"])
 
 
@@ -99,7 +145,13 @@ def test_filters_skip_category_building_and_name_keys():
     a = {"outdoor_seating": "yes", "amenity": "yes", "building": "yes", "building:levels": "no", "name": "yes",
          "cuisine": "yes", "name:signed": "no", "alt_name": "no", "smoking": "Yes", "religion": "muslim",
          "operator:type": "private", "ownership": "private", "source": "yes"}
-    assert filters_of(a) == {"outdoor_seating": "yes", "smoking": "yes"}
+    assert filters_of(a) == {"outdoor_seating": "yes", "smoking": "yes", "religion": ["muslim"]}
+
+
+def test_filters_of_enum_tags_are_lowercase_lists():
+    a = {"cuisine": "Pizza; italian;pizza", "religion": "muslim", "sport": "yes", "museum": " ",
+         "memorial": "plaque", "brand": "Konzum", "amenity": "restaurant"}
+    assert filters_of(a) == {"cuisine": ["pizza", "italian"], "religion": ["muslim"], "memorial": ["plaque"]}
 
 
 @pytest.mark.parametrize("value, ok", [
@@ -130,14 +182,16 @@ def test_nlp_text_is_normalized_without_location_or_duplicates():
          "addr:street": "Obala", "addr:city": "Trebinje", "outdoor_seating": "yes"}
     flt = {"outdoor_seating": "yes", "smoking": "no", "internet_access": "wlan", "access": "yes"}
     text = nlp_text_of(a, "Kafe bar „Jaz“", ["Кафе бар Јаз"], flt)
-    # the Cyrillic alias is the name again after normalization and goes; the brand is a separate part and stays
-    assert text == "kafe bar jaz cafe coffee shop balkan jaz outdoor seating"
+    # the Cyrillic alias is the name again after normalization and goes; the brand is a separate part and stays;
+    # Bosnian labels of amenity=cafe and the cuisines follow the category, except "kafe bar" (already in the name)
+    assert text == ("kafe bar jaz cafe kafić kafana kafeterija kafa kahva balkanska kuhinja roštilj coffee shop "
+                    "balkan jaz outdoor seating")
     assert text == normalize_query(text).clean                             # already in query normal form
     assert "trebinje" not in text and "obala" not in text
 
 
 def test_nlp_text_of_unnamed_poi():
-    assert nlp_text_of({"natural": "peak"}, None, [], {}) == "peak"
+    assert nlp_text_of({"natural": "peak"}, None, [], {}) == "peak vrh planina brdo"
     assert nlp_text_of({"tourism": "yes"}, None, [], {}) == "tourism"
 
 
@@ -166,8 +220,8 @@ def test_build_table_columns_and_location(table):
     assert list(table.reset_index().columns) == OUTPUT_COLUMNS
     assert table.loc[1, ["city", "city_source", "canton", "entity"]].tolist() == \
         ["Sarajevo", "osm", "Kanton Sarajevo", "Federacija Bosne i Hercegovine"]
-    assert table.loc[2, ["city", "city_source"]].tolist() == ["Opština Pale", "spatial"]
-    assert table.loc[3, ["city", "city_source"]].tolist() == ["Općina Ilijaš", "spatial"]
+    assert table.loc[2, ["city", "city_source"]].tolist() == ["Pale", "spatial"]
+    assert table.loc[3, ["city", "city_source"]].tolist() == ["Ilijaš", "spatial"]
     assert table.loc[2].geometry.geom_type == "Polygon"
     assert box(18.69, 43.84, 18.71, 43.86).contains(Point(table.loc[2, "lon"], table.loc[2, "lat"]))
 
@@ -176,9 +230,9 @@ def test_build_table_filters_and_text(table):
     assert json.loads(table.loc[1, "filters"]) == {"internet_access": "wlan", "outdoor_seating": "yes"}
     assert json.loads(table.loc[2, "filters"]) == {"wheelchair": "limited"}
     assert json.loads(table.loc[3, "filters"]) == {"drinking_water": "no"}
-    assert table.loc[1, "nlp_text"] == "kafić jaz cafe outdoor seating"
-    assert table.loc[2, "nlp_text"] == "apoteka pale pharmacy"           # no street, no city
-    assert table.loc[3, "nlp_text"] == "spring"
+    assert table.loc[1, "nlp_text"] == "kafić jaz cafe kafana kafe bar kafeterija outdoor seating"
+    assert table.loc[2, "nlp_text"] == "apoteka pale pharmacy ljekarna"  # no street, no city
+    assert table.loc[3, "nlp_text"] == "spring izvor vrelo česma"
     assert list(table.loc[1, "merged_ids"]) == [7]
     assert table.loc[2, "street"] == "Srpskih ratnika"
 
@@ -193,9 +247,92 @@ class FakeModel:
         return np.ones((len(texts), 4), dtype=np.float64)
 
 
-def test_embed_uses_passage_prefix_and_returns_float32():
+def test_embed_has_no_prefix_and_returns_float32():
     model = FakeModel()
     emb = embed(pd.Series(["kafić", "apoteka"]), model=model)
-    assert model.seen == ["passage: kafić", "passage: apoteka"]
+    assert model.seen == ["kafić", "apoteka"]
     assert model.kwargs["normalize_embeddings"] is True
     assert emb.shape == (2, 4) and emb.dtype == np.float32
+
+
+# --------------------------------------------------------------------------- versioned outputs (main)
+@pytest.fixture
+def inputs(tmp_path):
+    dedup, bounds = tmp_path / "pois_dedup.parquet", tmp_path / "boundaries.parquet"
+    dedup_output().to_parquet(dedup)
+    boundaries().to_parquet(bounds)
+    return dedup, bounds
+
+
+def run_prepare(inputs, out_dir, *extra):
+    from geoir.data import prepare
+    prepare.main(["--input", str(inputs[0]), "--boundaries", str(inputs[1]), "--processed-dir", str(out_dir),
+                  *extra])
+
+
+def test_main_writes_versioned_files_and_manifest(inputs, tmp_path, monkeypatch):
+    from geoir.data import prepare
+    from geoir.data.artifacts import paths_for, sha256_file
+    from geoir.retrieval.encoder import BM25Index
+
+    monkeypatch.setattr(prepare, "embed", lambda texts: np.ones((len(texts), 4), dtype=np.float32))
+    out = tmp_path / "processed"
+    out.mkdir()
+    (out / "pois_v3_embeddings.npy").write_bytes(b"old")          # v3 exists, so the next version is v4
+    run_prepare(inputs, out)
+
+    paths = paths_for("v4", out)
+    assert all(p.exists() for p in (paths.table, paths.embeddings, paths.bm25, paths.manifest))
+    manifest = json.loads(paths.manifest.read_text(encoding="utf-8"))
+    assert manifest["version"] == "v4" and manifest["use_prefix"] is False and manifest["row_count"] == 3
+    assert manifest["model_name"] == "intfloat/multilingual-e5-base" and manifest["embedding_dim"] == 4
+    assert manifest["filter_keys"] == ["drinking_water", "internet_access", "outdoor_seating", "wheelchair"]
+    assert manifest["inputs"][inputs[0].as_posix()]["sha256"] == sha256_file(inputs[0])
+    assert manifest["outputs"]["bm25"]["sha256"] == sha256_file(paths.bm25)
+
+    table = gpd.read_parquet(paths.table)
+    bm25 = BM25Index.load(paths.bm25)
+    assert bm25.ids == table["id"].tolist()
+    assert bm25.corpus_tokens == [tokenize_for_bm25(t) for t in table["nlp_text"]]
+    assert manifest["category_labels"]["file"] == "category_labels_bs.json"
+
+
+def test_main_skips_outputs_and_refuses_to_overwrite(inputs, tmp_path):
+    out = tmp_path / "processed"
+    run_prepare(inputs, out, "--version", "v7", "--no-embeddings", "--no-bm25")
+    manifest = json.loads((out / "pois_v7.manifest.json").read_text(encoding="utf-8"))
+    assert manifest["embedding_dim"] is None and manifest["bm25"] is None and manifest["outputs"]["embeddings"] is None
+    assert not (out / "pois_v7_embeddings.npy").exists() and not (out / "pois_v7_bm25.pkl").exists()
+
+    with pytest.raises(SystemExit, match="already has files"):
+        run_prepare(inputs, out, "--version", "v7", "--no-embeddings")
+    run_prepare(inputs, out, "--version", "v7", "--no-embeddings", "--overwrite")
+    assert (out / "pois_v7_bm25.pkl").exists()
+
+
+def test_retriever_loads_a_version(inputs, tmp_path):
+    from geoir.retrieval.retrieval import GeoRetriever
+    out = tmp_path / "processed"
+    run_prepare(inputs, out, "--no-embeddings")
+    r = GeoRetriever.from_version(processed_dir=out)
+    assert r.version == "v1" and r.embeddings is None and r.encoder.use_prefix is False
+    assert r._bm25 is not None                                       # the saved index, not rebuilt
+    assert r.search("apoteka", mode="bm25").ids[0] == 2
+
+
+def test_only_latin_script_aliases_are_kept():
+    from geoir.data.prepare import is_latin_script
+    assert is_latin_script("Stari most") and is_latin_script("Alte Brücke 2") and is_latin_script("Ølstue")
+    assert not is_latin_script("Стари мост") and not is_latin_script("莫斯塔尔古桥") and not is_latin_script("starый")
+    a = {"name": "Stari most", "name:en": "Old Bridge", "name:ru": "Старый мост", "name:zh": "莫斯塔尔古桥",
+         "name:ar": "جسر موستار القديم", "alt_name": "Most;Мост"}
+    assert names_of(a) == ("Stari most", ["Old Bridge", "Most"])
+
+
+def test_place_of_worship_labels_need_all_conditions():
+    mosque = nlp_text_of({"amenity": "place_of_worship", "religion": "muslim"}, None, [], {})
+    church = nlp_text_of({"amenity": "place_of_worship", "religion": "christian", "denomination": "roman_catholic"},
+                         None, [], {})
+    assert "džamija" in mosque and "crkva" not in mosque
+    assert "katolička crkva" in church and "džamija" not in church
+    assert "džamija" not in nlp_text_of({"amenity": "school", "religion": "muslim"}, None, [], {})

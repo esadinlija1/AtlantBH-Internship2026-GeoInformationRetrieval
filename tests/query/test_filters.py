@@ -234,3 +234,11 @@ def test_every_rule_matches_real_pois(pois):
 def test_24_7_matches_more_than_the_literal_value(pois):
     literal = sum(oh == "24/7" for _, oh in pois)
     assert sum(matches_poi({"opening_hours": "24/7"}, tags, oh) for tags, oh in pois) > literal
+
+
+def test_matches_poi_accepts_list_values():
+    from geoir.query.filters import matches_poi
+    poi = '{"cuisine": ["pizza", "italian"], "takeaway": "yes;only"}'
+    assert matches_poi({"cuisine": "Italian"}, poi)
+    assert matches_poi({"cuisine": ["burger", "pizza"], "takeaway": "only"}, poi)
+    assert not matches_poi({"cuisine": "burger"}, poi)

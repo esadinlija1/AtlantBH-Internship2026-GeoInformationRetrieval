@@ -240,25 +240,63 @@ def is_open_24_7(opening_hours: str | None) -> bool:
     return oh == OPEN_24_7 or bool(_ALL_DAY.match(oh))
 
 
+def poi_tags(poi_filters: Mapping[str, str] | str | None) -> Mapping[str, str]:
+    """A POI's `filters` value (JSON string, dict, None or NaN) as a dict."""
+    if isinstance(poi_filters, str):
+        return json.loads(poi_filters) if poi_filters.strip() else {}
+    return poi_filters if isinstance(poi_filters, Mapping) else {}
+
+
+def _tag_values(value: object) -> set[str]:
+    """A POI's tag value as a set of lowercase values: a ';' string is split ("yes;only"), a list (the ENUM_TAGS
+    of geoir.data.prepare, e.g. cuisine ["pizza", "italian"]) is taken element by element."""
+    if isinstance(value, str):
+        return {part.strip().lower() for part in value.split(";")}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {part.strip().lower() for v in value if isinstance(v, str) for part in v.split(";")}
+    return set()
+
+
+def _tag_matches(value: object, accepted: set[str]) -> bool:
+    """A tag value matches if any of its values is accepted: bool(set(poi_values) & accepted)."""
+    return bool(_tag_values(value) & accepted)
+
+
+def filter_satisfied(key: str, wanted: str | Sequence[str], tags: Mapping[str, str],
+                     opening_hours: str | None = None) -> bool:
+    """True if one extracted filter (`key` -> required value or list of accepted values) holds for a POI.
+
+        >>> filter_satisfied("takeaway", ["yes", "only"], {"takeaway": "yes;only"})
+        True
+        >>> filter_satisfied("cuisine", "pizza", {"cuisine": ["pizza", "italian"]})
+        True
+        >>> filter_satisfied("payment:cards_any", "yes", {"payment:visa": "yes"})
+        True
+        >>> filter_satisfied("opening_hours", "24/7", {}, "Mo-Su 00:00-24:00")
+        True
+    """
+    accepted = {wanted.lower()} if isinstance(wanted, str) else {w.lower() for w in wanted}
+    if key == "opening_hours":
+        return OPEN_24_7 in accepted and is_open_24_7(opening_hours)
+    if key == CARDS_ANY:
+        return any(_tag_matches(tags.get(k), accepted) for k in CARD_PAYMENT_KEYS)
+    return _tag_matches(tags.get(key), accepted)
+
+
+def count_matched_filters(filters: Mapping[str, str | Sequence[str]], poi_filters: Mapping[str, str] | str | None,
+                          opening_hours: str | None = None) -> int:
+    """How many of the extracted filters a POI satisfies (0..len(filters))."""
+    tags = poi_tags(poi_filters)
+    return sum(filter_satisfied(k, w, tags, opening_hours) for k, w in filters.items())
+
+
 def matches_poi(filters: Mapping[str, str | Sequence[str]], poi_filters: Mapping[str, str] | str | None,
                 opening_hours: str | None = None) -> bool:
     """True if a POI satisfies every extracted filter.
 
-    `poi_filters` is the POI's `filters` value from pois_clean.parquet (JSON string or dict); a POI without the
-    tag does not match. The virtual keys `payment:cards_any` and `opening_hours` are resolved as described in the
-    module docstring.
+    `poi_filters` is the POI's `filters` value (JSON string or dict); a POI without the tag does not match. A
+    tag value is compared case-insensitively, element by element when it is a JSON list or a ';' string. The virtual keys
+    `payment:cards_any` and `opening_hours` are resolved as described in the module docstring.
     """
-    if isinstance(poi_filters, str):
-        poi_filters = json.loads(poi_filters)
-    tags = poi_filters or {}
-    for key, wanted in filters.items():
-        accepted = {wanted} if isinstance(wanted, str) else set(wanted)
-        if key == "opening_hours":
-            ok = OPEN_24_7 in accepted and is_open_24_7(opening_hours)
-        elif key == CARDS_ANY:
-            ok = any(tags.get(k) in accepted for k in CARD_PAYMENT_KEYS)
-        else:
-            ok = tags.get(key) in accepted
-        if not ok:
-            return False
-    return True
+    tags = poi_tags(poi_filters)
+    return all(filter_satisfied(k, w, tags, opening_hours) for k, w in filters.items())

@@ -69,3 +69,17 @@ def normalize_query(raw_query: str) -> NormalizedQuery:
     text = unicodedata.normalize("NFC", raw_query)       # compose "c" + U+0301 into "ć" before cleanup
     clean = _clean_punctuation(to_latin(text).casefold())
     return NormalizedQuery(raw=raw_query, clean=clean, folded=fold_diacritics(clean))
+
+
+def tokenize_for_bm25(text: str) -> list[str]:
+    """BM25 tokens of a document or a query: `normalize_query(text).folded.split()`, each token lemmatized with
+    `geoir.query.lemmatize.lemmatize_token`.
+
+    The one tokenizer for both sides: `nlp_text` in geoir.data.prepare and the parsed query's residual text.
+    Lemmatization works on folded tokens, so "kafića" and "kafica" give the same token.
+
+        >>> tokenize_for_bm25("Apoteci i kafiću, Бања Лука")
+        ['apoteka', 'i', 'kafic', 'banja', 'luka']
+    """
+    from geoir.query.lemmatize import lemmatize_token
+    return [lemmatize_token(t) for t in normalize_query(text).folded.split()]
