@@ -235,7 +235,7 @@ class GeoRetriever:
             return self.spatial_candidates(float(user_lat), float(user_lon), radius_km)
         return everything, "none"
 
-    def spatial_candidates(self, user_lat: float, user_lon: float, radius_km: float = 15.0) -> tuple[np.ndarray, str]:
+    def spatial_candidates(self, user_lat: float, user_lon: float, radius_km: float = 2.0) -> tuple[np.ndarray, str]:
         """Rows within `radius_km` of the user ("radius"), or all rows if none is ("radius_fallback")."""
         dist = _haversine_km(user_lat, user_lon, self._lat, self._lon)
         hit = np.flatnonzero(dist <= radius_km)
