@@ -9,11 +9,18 @@
    none is that close). Otherwise all rows ("none");
 3. attribute filters: for each candidate, how many of the parsed filters it satisfies (`matched_filters`, scored
    with `geoir.query.filters.filter_satisfied`, the same logic as `matches_poi`);
-4. similarity of the residual text: cosine (semantic), BM25 (bm25), or alpha * cosine + (1 - alpha) * BM25
-   scaled to [0, 1] over the candidates (hybrid);
-5. ranking: by `matched_filters` descending, then by similarity descending, then by table order.
+4. score components (`GeoRetriever.score_components`): cosine of the query embedding (the residual text when the
+   parser found filters, otherwise the whole query) and BM25 of the residual, both over the candidates, plus the
+   distance to the user when coordinates are given;
+5. fusion (`fuse`, plain NumPy): the mode's score, or for hybrid either
+   linear: alpha * norm(cosine) + (1 - alpha) * norm(BM25), norms "none" / "minmax" / "zscore" over the candidates,
+           plus prox_weight * exp(-dist_km / prox_tau_km) when distance matters (`_wants_distance`), or
+   rrf:    sum of 1 / (rrf_k + rank) over the cosine and BM25 rankings of the candidates (a POI with BM25 = 0 gets
+           nothing from BM25), plus rrf_dist_weight / (rrf_k + distance rank) when distance matters;
+6. ranking: by `matched_filters` descending, then by the fused score descending, then by table order.
 
 The retriever keeps no per-query state, so one instance can serve a notebook, `geoir.eval.evaluate` and an API.
+`score_components` + `fuse` let a grid search encode every query once and try many fusion settings on the result.
 """
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ import json
 import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -30,7 +37,6 @@ from geoir.data.artifacts import PROCESSED_DIR, latest_version, paths_for, read_
 from geoir.query.filters import filter_satisfied, poi_tags
 from geoir.query.gazetteer import CityGazetteer
 from geoir.query.models import ParsedQuery
-from geoir.query.normalize import fold_diacritics
 from geoir.query.parser import RuleBasedQueryParser
 from geoir.retrieval.encoder import MODES, BM25Index, Mode, QueryEncoder, ScoreNorm, normalize_scores
 
@@ -99,20 +105,114 @@ def _is_coordinate(value: Any) -> bool:
     return value is not None and not (isinstance(value, float) and np.isnan(value))
 
 
-# words asking for what is close to the user, matched in the lowercased query without diacritics
-PROXIMITY_WORDS = ("blizu", "najbliz", "u krugu", "okolini", "pored mene", "near", "closest", "nearest", "nearby",
-                   "around")
-
-
-def _wants_distance(raw_query: str, parsed: ParsedQuery, lat, lon) -> bool:
-    """True if distance to the user should break ties: the user's location is known and the query names no city,
-    or names one but asks for something near ("blizu", "najbliži", "nearby", ...)."""
-    if lat is None or lon is None:
+def _wants_distance(parsed: ParsedQuery, lat, lon) -> bool:
+    """True if distance to the user should count: the user's location is known (not None / NaN) and the query
+    names no city, or names one but asks for something near (`parsed.is_near_intent`: "u blizini", "najbliži",
+    "u krugu od", "near me", ...)."""
+    if not (_is_coordinate(lat) and _is_coordinate(lon)):
         return False
     if parsed.location is None:
         return True
-    text = fold_diacritics(raw_query.lower())
-    return any(w in text for w in PROXIMITY_WORDS)
+    return parsed.is_near_intent
+
+
+# ------------------------------------------------------------------------------------------------- fusion
+Fusion = Literal["linear", "rrf"]
+Norm = Literal["none", "minmax", "zscore"]
+FUSIONS: tuple[str, ...] = ("linear", "rrf")
+NORMS: tuple[str, ...] = ("none", "minmax", "zscore")
+
+
+def _normalize(scores: np.ndarray, method: str) -> np.ndarray:
+    """`normalize_scores` over the candidates, or the scores unchanged for "none"."""
+    return scores if method == "none" else normalize_scores(scores, method)
+
+
+def _ranks(scores: np.ndarray, descending: bool = True) -> np.ndarray:
+    """1-based competition ranks ("1224"): tied scores share the best rank, so a tie never depends on row order.
+
+        >>> _ranks(np.array([0.2, 0.9, 0.2, 0.5])).tolist()
+        [3, 1, 3, 2]
+    """
+    key = -np.asarray(scores, dtype=np.float64) if descending else np.asarray(scores, dtype=np.float64)
+    return np.searchsorted(np.sort(key), key, side="left") + 1
+
+
+def _components_mode(components: Mapping[str, Any]) -> Mode:
+    has_sem, has_bm25 = components.get("semantic") is not None, components.get("bm25") is not None
+    if has_sem and has_bm25:
+        return "hybrid"
+    if has_sem or has_bm25:
+        return "semantic" if has_sem else "bm25"
+    raise ValueError("components have neither 'semantic' nor 'bm25' scores")
+
+
+def fuse(components: Mapping[str, Any], fusion: Fusion = "linear", alpha: float = 0.7, rrf_k: float = 60,
+         sem_norm: Norm = "none", bm25_norm: Norm = "minmax", prox_weight: float = 0.05, prox_tau_km: float = 2.0,
+         wants_distance: bool = False, rrf_dist_weight: float = 0.5, *, mode: Mode | None = None) -> np.ndarray:
+    """Final score of every candidate from `GeoRetriever.score_components` output; plain NumPy, no model.
+
+    `mode` (default: hybrid if both "semantic" and "bm25" are there, else the one that is) picks the lists:
+
+    * linear: semantic / bm25 mode use their raw score; hybrid uses
+      alpha * norm(semantic, sem_norm) + (1 - alpha) * norm(bm25, bm25_norm). With `wants_distance` and a
+      `dist_km`, prox_weight * exp(-dist_km / prox_tau_km) is added.
+    * rrf: sum of 1 / (rrf_k + rank) over the mode's lists, ranks 1-based within the candidates; a candidate with
+      BM25 = 0 gets no BM25 term. With `wants_distance` and a `dist_km`, rrf_dist_weight / (rrf_k + distance rank)
+      is added (nearest = rank 1). `alpha`, the norms and `prox_*` are not used.
+
+    The defaults give the scores of the original search: hybrid = alpha * cosine + (1 - alpha) * minmax(BM25).
+
+        >>> c = {"semantic": np.array([0.9, 0.8, 0.7]), "bm25": np.array([0.0, 4.0, 2.0]), "dist_km": None}
+        >>> fuse(c).round(3).tolist()                       # 0.7 * cos + 0.3 * minmax(bm25)
+        [0.63, 0.86, 0.64]
+        >>> (fuse(c, "rrf", rrf_k=1) * 12).round(3).tolist()  # 1/(1+r_sem) + 1/(1+r_bm25), no BM25 term for row 0
+        [6.0, 10.0, 7.0]
+    """
+    if fusion not in FUSIONS:
+        raise ValueError(f"unknown fusion {fusion!r}; use one of {FUSIONS}")
+    for name, norm in (("sem_norm", sem_norm), ("bm25_norm", bm25_norm)):
+        if norm not in NORMS:
+            raise ValueError(f"unknown {name} {norm!r}; use one of {NORMS}")
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if rrf_k <= 0:
+        raise ValueError(f"rrf_k must be positive, got {rrf_k}")
+    # plain floats: a NumPy scalar (np.float64 from a DataFrame row) would turn float32 scores into float64 and
+    # break near-ties differently from search(), which gets Python floats
+    alpha, rrf_k, prox_weight, prox_tau_km = float(alpha), float(rrf_k), float(prox_weight), float(prox_tau_km)
+    rrf_dist_weight = float(rrf_dist_weight)
+    mode = mode or _components_mode(components)
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}; use one of {MODES}")
+    sem = components.get("semantic") if mode in ("semantic", "hybrid") else None
+    bm25 = components.get("bm25") if mode in ("bm25", "hybrid") else None
+    if (mode != "bm25" and sem is None) or (mode != "semantic" and bm25 is None):
+        raise ValueError(f"mode {mode!r} needs the {'semantic and bm25' if mode == 'hybrid' else mode} scores")
+    dist = components.get("dist_km")
+    use_distance = wants_distance and dist is not None
+
+    if fusion == "linear":
+        if mode == "semantic":
+            score = sem
+        elif mode == "bm25":
+            score = bm25
+        else:
+            score = alpha * _normalize(sem, sem_norm) + (1 - alpha) * _normalize(bm25, bm25_norm)
+        if use_distance and prox_weight > 0:
+            score = score + prox_weight * np.exp(-np.asarray(dist) / prox_tau_km)
+        return score
+
+    n = len(sem) if sem is not None else len(bm25)
+    score = np.zeros(n, dtype=np.float64)
+    if sem is not None:
+        score += 1.0 / (rrf_k + _ranks(sem))
+    if bm25 is not None:
+        bm25 = np.asarray(bm25)
+        score += np.where(bm25 > 0, 1.0 / (rrf_k + _ranks(bm25)), 0.0)
+    if use_distance and rrf_dist_weight > 0:
+        score += rrf_dist_weight / (rrf_k + _ranks(np.asarray(dist), descending=False))
+    return score
 
 
 def _none_if_missing(value: Any) -> Any:
@@ -249,35 +349,63 @@ class GeoRetriever:
                  if filter_satisfied(k, wanted, self._tags[i], self._opening_hours[i])] for i in candidates]
         return np.array([len(k) for k in keys], dtype=np.int64), [tuple(k) for k in keys]
 
+    def semantic_scores(self, parsed: ParsedQuery, candidates: np.ndarray, raw_query: str | None = None) -> np.ndarray:
+        """Cosine of the query embedding with each candidate's passage embedding. The query text is the residual
+        when the parser found filters, otherwise the whole `raw_query` (when given)."""
+        if self.embeddings is None:
+            raise ValueError("semantic search needs embeddings; this retriever was created without them")
+        sem_text = parsed.residual_clean if parsed.filters or raw_query is None else raw_query
+        q = self.encoder.encode_semantic(sem_text)
+        emb = self.embeddings if len(candidates) == len(self.table) else self.embeddings[candidates]
+        return emb @ q
+
+    def bm25_scores(self, parsed: ParsedQuery, candidates: np.ndarray) -> np.ndarray:
+        """BM25 of the residual text (`residual_folded`) for each candidate; 0 where no query term occurs."""
+        return self.bm25.score(parsed.residual_folded, candidates)
+
+    def score_components(self, parsed: ParsedQuery, candidates: np.ndarray, raw_query: str | None = None,
+                         user_lat: float | None = None, user_lon: float | None = None, *,
+                         mode: Mode = "hybrid") -> dict[str, Any]:
+        """Everything `fuse` and the ranking need for one query, computed once (the query is encoded here):
+        "semantic" / "bm25" (None when `mode` does not use them), "dist_km" (None without coordinates),
+        "n_matched", "matched_keys"; all aligned with `candidates`."""
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}; use one of {MODES}")
+        n_matched, matched_keys = self.filter_matches(parsed, candidates)
+        has_coords = _is_coordinate(user_lat) and _is_coordinate(user_lon)
+        return {
+            "semantic": self.semantic_scores(parsed, candidates, raw_query) if mode != "bm25" else None,
+            "bm25": self.bm25_scores(parsed, candidates) if mode != "semantic" else None,
+            "dist_km": (_haversine_km(float(user_lat), float(user_lon), self._lat[candidates], self._lon[candidates])
+                        if has_coords else None),
+            "n_matched": n_matched,
+            "matched_keys": matched_keys,
+        }
+
     def similarity(self, parsed: ParsedQuery, candidates: np.ndarray, mode: Mode = "hybrid",
                    alpha: float = 0.7, raw_query: str | None = None) -> dict[str, np.ndarray]:
-        """Scores of the candidates for the residual text: "score" plus its "semantic" / "bm25" parts. Without
-        parsed filters, the semantic part encodes the whole `raw_query` (when given) instead of the residual."""
+        """Scores of the candidates without distance: "score" (linear fusion, this retriever's `bm25_norm`) plus
+        its "semantic" / "bm25" parts."""
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}; use one of {MODES}")
         out: dict[str, np.ndarray] = {}
-        if mode in ("semantic", "hybrid"):
-            if self.embeddings is None:
-                raise ValueError(f"mode {mode!r} needs embeddings; this retriever was created without them")
-            sem_text = parsed.residual_clean if parsed.filters or raw_query is None else raw_query
-            q = self.encoder.encode_semantic(sem_text)
-            emb = self.embeddings if len(candidates) == len(self.table) else self.embeddings[candidates]
-            out["semantic"] = emb @ q
-        if mode in ("bm25", "hybrid"):
-            out["bm25"] = self.bm25.score(parsed.residual_folded, candidates)
-        if mode == "semantic":
-            out["score"] = out["semantic"]
-        elif mode == "bm25":
-            out["score"] = out["bm25"]
-        else:
-            out["score"] = alpha * out["semantic"] + (1 - alpha) * normalize_scores(out["bm25"], self.bm25_norm)
+        if mode != "bm25":
+            out["semantic"] = self.semantic_scores(parsed, candidates, raw_query)
+        if mode != "semantic":
+            out["bm25"] = self.bm25_scores(parsed, candidates)
+        out["score"] = fuse(out, alpha=alpha, bm25_norm=self.bm25_norm, mode=mode)
         return out
 
     # ----------------------------------------------------------------------------------------- search
     def search(self, raw_query: str, *, mode: Mode = "hybrid", top_k: int = 10, alpha: float = 0.7,
                user_lat: float | None = None, user_lon: float | None = None, radius_km: float = 15.0,
-               prox_weight: float = 0.05, prox_tau_km: float = 2.0) -> SearchResponse:
+               prox_weight: float = 0.05, prox_tau_km: float = 2.0, fusion: Fusion = "linear", rrf_k: float = 60,
+               sem_norm: Norm = "none", bm25_norm: Norm | None = None,
+               rrf_dist_weight: float = 0.5) -> SearchResponse:
         """Search; `user_lat` / `user_lon` (degrees) limit the candidates to `radius_km` around the user when the
-        query names no city. When `_wants_distance`, `prox_weight * exp(-dist_km / prox_tau_km)` is added to the
-        similarity as a tie-breaker (it never outranks a POI matching more filters)."""
+        query names no city. The fusion parameters go to `fuse` (`bm25_norm=None`: this retriever's
+        `bm25_norm`); distance counts only when `_wants_distance`, and never outranks a POI matching more
+        filters. `similarity_score` of a hit is the fused score without the distance part."""
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}; use one of {MODES}")
         if not 0.0 <= alpha <= 1.0:
@@ -287,17 +415,14 @@ class GeoRetriever:
 
         parsed = self.parser.parse(raw_query)
         candidates, city_filter = self.city_candidates(parsed, user_lat, user_lon, radius_km)
-        n_matched, matched_keys = self.filter_matches(parsed, candidates)
-        scores = self.similarity(parsed, candidates, mode, alpha, raw_query=raw_query)
-        sim = scores["score"]
-        has_coords = _is_coordinate(user_lat) and _is_coordinate(user_lon)
-        dist_km = (_haversine_km(float(user_lat), float(user_lon), self._lat[candidates], self._lon[candidates])
-                   if has_coords else None)
-        if (dist_km is not None and prox_weight > 0
-                and _wants_distance(raw_query, parsed, user_lat if has_coords else None, user_lon)):
-            final_score = sim + prox_weight * np.exp(-dist_km / prox_tau_km)
-        else:
-            final_score = sim
+        comps = self.score_components(parsed, candidates, raw_query, user_lat, user_lon, mode=mode)
+        n_matched, matched_keys = comps["n_matched"], comps["matched_keys"]
+        wants = _wants_distance(parsed, user_lat, user_lon)
+        params = dict(fusion=fusion, alpha=alpha, rrf_k=rrf_k, sem_norm=sem_norm,
+                      bm25_norm=self.bm25_norm if bm25_norm is None else bm25_norm, prox_weight=prox_weight,
+                      prox_tau_km=prox_tau_km, rrf_dist_weight=rrf_dist_weight, mode=mode)
+        sim = fuse(comps, wants_distance=False, **params)
+        final_score = fuse(comps, wants_distance=True, **params) if wants else sim
 
         # np.lexsort sorts by the last key first and is stable: filters desc, then score desc, then table order
         top = np.lexsort((-final_score, -n_matched))[:top_k]
@@ -317,7 +442,9 @@ class GeoRetriever:
             "city_filter": city_filter,
             "city": parsed.location.canonical_name if parsed.location else None,
             "candidates_with_all_filters": int((n_matched == total).sum()) if total else None,
-            "alpha": alpha if mode == "hybrid" else None,
+            "alpha": alpha if mode == "hybrid" and fusion == "linear" else None,
+            "fusion": fusion if mode == "hybrid" else None,
+            "uses_distance": bool(wants and comps["dist_km"] is not None),
             "radius_km": radius_km if city_filter.startswith("radius") else None,
         }
         return SearchResponse(parsed=parsed, mode=mode, total_candidates=len(candidates), hits=hits,

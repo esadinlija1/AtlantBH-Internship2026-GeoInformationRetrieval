@@ -17,6 +17,7 @@ Query files are a JSON list of objects (or {"queries": [...]}) with `query` and 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import time
 from dataclasses import dataclass
@@ -92,36 +93,33 @@ def _slices(per_query: pd.DataFrame) -> dict[str, pd.Series]:
     return out
 
 
-def evaluate_retriever(retriever: GeoRetriever, queries: Iterable[dict[str, Any]], mode: Mode = "hybrid",
-                       ks: Sequence[int] = DEFAULT_KS, *, alpha: float = 0.7) -> EvalReport:
-    """Run every query through `retriever.search(query, mode=mode, top_k=max(ks))` and score it."""
-    ks = tuple(sorted(set(ks)))
-    names = metric_names(ks)
-    owner = retriever.id_owner()
-    rows = []
-    for q in queries:
-        start = time.perf_counter()
-        user_lat, user_lon = q.get("user_lat", q.get("lat")), q.get("user_lon", q.get("lon"))
-        resp = retriever.search(q["query"], mode=mode, top_k=max(ks), alpha=alpha, user_lat=user_lat, user_lon=user_lon)
-        latency_ms = (time.perf_counter() - start) * 1000
+def _user_coords(q: dict[str, Any]) -> tuple[Any, Any]:
+    """The user's location of an eval query: `user_lat` / `user_lon`, else `lat` / `lon` (None if absent)."""
+    return q.get("user_lat", q.get("lat")), q.get("user_lon", q.get("lon"))
 
-        ranked = [h.all_ids for h in resp.hits]
-        relevant = set(q["relevant_ids"])
-        first = next((i for i, ids in enumerate(ranked, start=1) if relevant & set(ids)), None)
-        row = {
-            "query_id": q["query_id"], "query": q["query"], "category": q.get("category"), "tags": q.get("tags", []),
-            "mode": mode, "city": resp.diagnostics["city"], "city_filter": resp.diagnostics["city_filter"],
-            "n_filters": len(resp.parsed.filters), "filters": json.dumps(resp.parsed.filters, ensure_ascii=False),
-            "residual": resp.parsed.residual_clean, "total_candidates": resp.total_candidates,
-            "relevant_ids": sorted(relevant), "relevant_missing": sum(r not in owner for r in relevant),
-            "retrieved_ids": [h.id for h in resp.hits], "top1_name": resp.hits[0].primary_name if resp.hits else None,
-            "first_relevant_rank": first, "latency_ms": latency_ms,
-        }
-        for name in names:
-            metric, k = name.split("@")
-            row[name] = METRICS[metric](ranked, relevant, int(k))
-        rows.append(row)
 
+def _query_row(q: dict[str, Any], mode: str, parsed, city_filter: str, total_candidates: int,
+               ranked: list[tuple[int, ...]], top1_name: Any, owner: dict[int, int], latency_ms: float,
+               names: Sequence[str]) -> dict[str, Any]:
+    """One per_query row: what the search did and the metrics of its ranked list (each entry: id + merged ids)."""
+    relevant = set(q["relevant_ids"])
+    first = next((i for i, ids in enumerate(ranked, start=1) if relevant & set(ids)), None)
+    row = {
+        "query_id": q["query_id"], "query": q["query"], "category": q.get("category"), "tags": q.get("tags", []),
+        "mode": mode, "city": parsed.location.canonical_name if parsed.location else None, "city_filter": city_filter,
+        "n_filters": len(parsed.filters), "filters": json.dumps(parsed.filters, ensure_ascii=False),
+        "residual": parsed.residual_clean, "total_candidates": total_candidates,
+        "relevant_ids": sorted(relevant), "relevant_missing": sum(r not in owner for r in relevant),
+        "retrieved_ids": [ids[0] for ids in ranked], "top1_name": top1_name,
+        "first_relevant_rank": first, "latency_ms": latency_ms,
+    }
+    for name in names:
+        metric, k = name.split("@")
+        row[name] = METRICS[metric](ranked, relevant, int(k))
+    return row
+
+
+def _report(rows: list[dict[str, Any]], mode: str, ks: tuple[int, ...], names: Sequence[str]) -> EvalReport:
     per_query = pd.DataFrame(rows)
     if per_query.empty:
         raise ValueError("no queries to evaluate")
@@ -138,6 +136,146 @@ def evaluate_retriever(retriever: GeoRetriever, queries: Iterable[dict[str, Any]
                "latency_ms_p50": round(float(lat.median()), 2), "latency_ms_p95": round(float(lat.quantile(0.95)), 2),
                "relevant_missing_from_table": int(per_query["relevant_missing"].sum())}
     return EvalReport(mode=mode, ks=ks, summary=summary, by_slice=by_slice, per_query=per_query)
+
+
+def evaluate_retriever(retriever: GeoRetriever, queries: Iterable[dict[str, Any]], mode: Mode = "hybrid",
+                       ks: Sequence[int] = DEFAULT_KS, *, alpha: float = 0.7, **search_params) -> EvalReport:
+    """Run every query through `retriever.search(query, mode=mode, top_k=max(ks), ...)` and score it.
+    `search_params` (fusion, rrf_k, sem_norm, prox_weight, radius_km, ...) go to `search` as they are."""
+    ks = tuple(sorted(set(ks)))
+    names = metric_names(ks)
+    owner = retriever.id_owner()
+    rows = []
+    for q in queries:
+        start = time.perf_counter()
+        user_lat, user_lon = _user_coords(q)
+        resp = retriever.search(q["query"], mode=mode, top_k=max(ks), alpha=alpha, user_lat=user_lat,
+                                user_lon=user_lon, **search_params)
+        latency_ms = (time.perf_counter() - start) * 1000
+        rows.append(_query_row(q, mode, resp.parsed, resp.diagnostics["city_filter"], resp.total_candidates,
+                               [h.all_ids for h in resp.hits], resp.hits[0].primary_name if resp.hits else None,
+                               owner, latency_ms, names))
+    return _report(rows, mode, ks, names)
+
+
+# --------------------------------------------------------------------------------------------- fast grid search
+@dataclass
+class CachedQuery:
+    """One query's parse, candidates and score components, computed once by `precompute`."""
+    query: dict[str, Any]
+    parsed: Any                           # ParsedQuery
+    city_filter: str
+    candidates: np.ndarray                # row indices into the retriever's table
+    components: dict[str, Any]            # GeoRetriever.score_components output
+    wants_distance: bool
+    latency_ms: float                     # parse + place filter + filters + encoding + BM25
+
+
+@dataclass
+class FusionCache:
+    """`precompute` output: the cached queries plus what is needed to turn rows into ranked ids."""
+    entries: list[CachedQuery]
+    mode: Mode
+    bm25_norm: str
+    ids: np.ndarray                       # POI id of each table row
+    merged: list[tuple[int, ...]]         # merged ids of each table row
+    names: np.ndarray                     # primary_name of each table row
+    owner: dict[int, int]
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+
+def precompute(retriever: GeoRetriever, queries: Iterable[dict[str, Any]], *, mode: Mode = "hybrid",
+               radius_km: float = 15.0) -> FusionCache:
+    """Parse, filter and score every query once (one encoding per query), for `evaluate_fused` / `grid_search`.
+
+    The candidates and components are exactly the ones `retriever.search` would use with the same `radius_km`,
+    so any fusion setting evaluated on the cache gives the ranking `search` would give with that setting."""
+    from geoir.retrieval.retrieval import _wants_distance
+    entries = []
+    for q in queries:
+        start = time.perf_counter()
+        user_lat, user_lon = _user_coords(q)
+        parsed = retriever.parser.parse(q["query"])
+        candidates, city_filter = retriever.city_candidates(parsed, user_lat, user_lon, radius_km)
+        comps = retriever.score_components(parsed, candidates, q["query"], user_lat, user_lon, mode=mode)
+        entries.append(CachedQuery(query=q, parsed=parsed, city_filter=city_filter, candidates=candidates,
+                                   components=comps, wants_distance=_wants_distance(parsed, user_lat, user_lon),
+                                   latency_ms=(time.perf_counter() - start) * 1000))
+    return FusionCache(entries=entries, mode=mode, bm25_norm=retriever.bm25_norm, ids=retriever._ids,
+                       merged=retriever._merged, names=retriever.table["primary_name"].to_numpy(dtype=object),
+                       owner=retriever.id_owner())
+
+
+def _check_queries(cache: FusionCache, queries: Sequence[dict[str, Any]] | None) -> None:
+    if queries is None:
+        return
+    got = [str(q["query_id"]) for q in queries]
+    if got != [e.query["query_id"] for e in cache.entries]:
+        raise ValueError("the queries are not the ones the cache was computed for (query_id order differs)")
+
+
+def evaluate_fused(cache: FusionCache, queries: Sequence[dict[str, Any]] | None = None,
+                   ks: Sequence[int] = DEFAULT_KS, *, mode: Mode | None = None, **fuse_params) -> EvalReport:
+    """The metrics and slices of `evaluate_retriever`, from cached components: `fuse(**fuse_params)` over all of
+    a query's candidates, ranked by (matched filters, fused score) like `search`, then cut to max(ks).
+    `queries` (optional) must be the cached ones, in order; `latency_ms` is the cached search time plus fusion."""
+    from geoir.retrieval.retrieval import fuse
+    _check_queries(cache, queries)
+    mode = mode or cache.mode
+    if mode != cache.mode and cache.mode != "hybrid":
+        raise ValueError(f"the cache was computed for mode {cache.mode!r}; it cannot evaluate {mode!r}")
+    fuse_params = {"bm25_norm": cache.bm25_norm, **fuse_params}
+    ks = tuple(sorted(set(ks)))
+    names = metric_names(ks)
+    top_k = max(ks)
+    rows = []
+    for e in cache.entries:
+        start = time.perf_counter()
+        comps = e.components
+        score = fuse(comps, wants_distance=e.wants_distance, mode=mode, **fuse_params)
+        order = np.lexsort((-score, -comps["n_matched"]))[:top_k]        # rank all candidates, then cut
+        rows_ = e.candidates[order]
+        ranked = [(int(cache.ids[r]), *cache.merged[r]) for r in rows_.tolist()]
+        top1 = cache.names[rows_[0]] if len(rows_) else None
+        latency_ms = e.latency_ms + (time.perf_counter() - start) * 1000
+        rows.append(_query_row(e.query, mode, e.parsed, e.city_filter, len(e.candidates), ranked,
+                               None if top1 is None or (isinstance(top1, float) and np.isnan(top1)) else top1,
+                               cache.owner, latency_ms, names))
+    return _report(rows, mode, ks, names)
+
+
+def param_grid(**axes: Sequence[Any]) -> list[dict[str, Any]]:
+    """Every combination of the given parameter values.
+
+        >>> param_grid(fusion=["rrf"], rrf_k=[20, 60])
+        [{'fusion': 'rrf', 'rrf_k': 20}, {'fusion': 'rrf', 'rrf_k': 60}]
+    """
+    keys = list(axes)
+    return [dict(zip(keys, values)) for values in itertools.product(*(axes[k] for k in keys))]
+
+
+def grid_search(cache: FusionCache, queries: Sequence[dict[str, Any]] | None, grid: Iterable[dict[str, Any]],
+                ks: Sequence[int] = DEFAULT_KS, *, metrics: Sequence[str] = ("NDCG", "MRR", "Hit"),
+                at: int | None = None, mode: Mode | None = None) -> pd.DataFrame:
+    """One row per parameter combination of `grid` (dicts of `fuse` parameters), best NDCG@`at` first.
+
+    Columns: the parameters, then `<metric>@<at>` over all queries, then `<metric>@<at> <category>` for every
+    `category:` slice (the query type in dev_queries.json)."""
+    at = at or max(ks)
+    cols = [f"{m}@{at}" for m in metrics]
+    rows = []
+    for params in grid:
+        report = evaluate_fused(cache, queries, ks, mode=mode, **params)
+        bs = report.by_slice
+        row = {**params, **{c: float(bs.at["all", c]) for c in cols}}
+        for sl in bs.index:
+            if sl.startswith("category:"):
+                row.update({f"{c} {sl.split(':', 1)[1]}": float(bs.at[sl, c]) for c in cols})
+        rows.append(row)
+    out = pd.DataFrame(rows)
+    return out.sort_values(cols, ascending=False, kind="mergesort").reset_index(drop=True)
 
 
 def compare_modes(retriever: GeoRetriever, queries: Sequence[dict[str, Any]], modes: Sequence[Mode] = MODES,

@@ -7,7 +7,8 @@ import pytest
 from geoir.query.gazetteer import CityGazetteer
 from geoir.query.parser import RuleBasedQueryParser
 from geoir.retrieval.encoder import QueryEncoder
-from geoir.retrieval.retrieval import GeoRetriever, SearchResponse
+from geoir.retrieval.encoder import normalize_scores
+from geoir.retrieval.retrieval import GeoRetriever, SearchResponse, _haversine_km, _wants_distance, fuse
 
 
 def test_city_filter_narrows_candidates(toy_retriever):
@@ -114,3 +115,83 @@ def test_user_location_keeps_pois_within_radius(toy_table, bow_model):
     far = retriever.search("kafić", mode="bm25", user_lat=45.0, user_lon=15.0)
     assert far.diagnostics["city_filter"] == "radius_fallback" and far.total_candidates == len(table)
     assert retriever.search("kafić", mode="bm25").diagnostics["radius_km"] is None
+
+
+def _original_search(r, query, mode, alpha=0.7, user_lat=None, user_lon=None, prox_weight=0.05, prox_tau_km=2.0):
+    """The scoring of search() before score_components / fuse, written out: ids and similarity scores."""
+    parsed = r.parser.parse(query)
+    cand, _ = r.city_candidates(parsed, user_lat, user_lon)
+    n_matched, _ = r.filter_matches(parsed, cand)
+    sem_text = parsed.residual_clean if parsed.filters else query
+    sem = r.embeddings[cand] @ r.encoder.encode_semantic(sem_text) if mode != "bm25" else None
+    bm25 = r.bm25.score(parsed.residual_folded, cand) if mode != "semantic" else None
+    sim = {"semantic": sem, "bm25": bm25}.get(mode)
+    if mode == "hybrid":
+        sim = alpha * sem + (1 - alpha) * normalize_scores(bm25, "minmax")
+    final = sim
+    if user_lat is not None and parsed.location is None:
+        d = _haversine_km(user_lat, user_lon, r._lat[cand], r._lon[cand])
+        final = sim + prox_weight * np.exp(-d / prox_tau_km)
+    top = np.lexsort((-final, -n_matched))[:10]
+    return [int(r._ids[cand[j]]) for j in top], [float(sim[j]) for j in top]
+
+
+@pytest.mark.parametrize("mode", ["semantic", "bm25", "hybrid"])
+@pytest.mark.parametrize("query, coords", [
+    ("kafić sa baštom bez pušenja u Sarajevu", (None, None)), ("kafić", (None, None)), ("apoteka 24/7", (None, None)),
+    ("kafić", (43.85, 18.41)), ("pekara", (43.8, 18.4)),
+])
+def test_default_fusion_gives_the_original_ranking(toy_retriever, mode, query, coords):
+    r = toy_retriever.search(query, mode=mode, user_lat=coords[0], user_lon=coords[1])
+    ids, scores = _original_search(toy_retriever, query, mode, user_lat=coords[0], user_lon=coords[1])
+    assert r.ids == ids
+    assert [h.similarity_score for h in r.hits] == scores                  # exactly, not approx
+
+
+def test_linear_sem_norm_rescales_the_cosine():
+    c = {"semantic": np.array([0.80, 0.85, 0.90]), "bm25": np.array([3.0, 0.0, 0.0]), "dist_km": None}
+    assert np.argmax(fuse(c, alpha=0.7)) == 0                              # raw cosine: minmax(BM25) dominates
+    assert np.argmax(fuse(c, alpha=0.7, sem_norm="minmax")) == 2           # both in [0, 1]: cosine counts
+    with pytest.raises(ValueError, match="sem_norm"):
+        fuse(c, sem_norm="max")
+
+
+def test_rrf_ranks_within_candidates_and_skips_zero_bm25():
+    c = {"semantic": np.array([0.9, 0.8, 0.7, 0.6]), "bm25": np.array([0.0, 0.0, 5.0, 1.0]), "dist_km": None}
+    got = fuse(c, "rrf", rrf_k=10)
+    want = np.array([1 / 11, 1 / 12, 1 / 13 + 1 / 11, 1 / 14 + 1 / 12])
+    assert got == pytest.approx(want)
+    assert fuse({**c, "bm25": np.zeros(4)}, "rrf", rrf_k=10) == pytest.approx(1 / (10 + np.arange(1, 5)))
+
+
+def test_rrf_distance_list_only_when_distance_matters():
+    c = {"semantic": np.array([0.9, 0.8]), "bm25": np.array([0.0, 0.0]), "dist_km": np.array([5.0, 0.2])}
+    assert np.argmax(fuse(c, "rrf", rrf_k=1, wants_distance=False)) == 0
+    assert np.argmax(fuse(c, "rrf", rrf_k=1, wants_distance=True, rrf_dist_weight=1.5)) == 1   # nearer wins
+    assert fuse(c, "rrf", rrf_k=1, wants_distance=True, rrf_dist_weight=0.0) == pytest.approx(
+        fuse(c, "rrf", rrf_k=1))
+
+
+def test_wants_distance_uses_the_parsed_near_intent(toy_retriever):
+    p = toy_retriever.parser.parse
+    assert _wants_distance(p("kafić"), 43.8, 18.4)                         # no city: distance always counts
+    assert not _wants_distance(p("kafić u Sarajevu"), 43.8, 18.4)
+    assert _wants_distance(p("najbliži kafić u Sarajevu"), 43.8, 18.4)
+    assert not _wants_distance(p("kafić"), None, 18.4) and not _wants_distance(p("kafić"), float("nan"), 18.4)
+
+
+def test_score_components_feed_fuse(toy_retriever):
+    parsed = toy_retriever.parser.parse("kafić sa baštom")
+    cand, _ = toy_retriever.city_candidates(parsed)
+    comps = toy_retriever.score_components(parsed, cand, "kafić sa baštom", 43.8, 18.4)
+    assert set(comps) == {"semantic", "bm25", "dist_km", "n_matched", "matched_keys"}
+    assert len(comps["semantic"]) == len(comps["bm25"]) == len(comps["dist_km"]) == len(cand)
+    assert comps["n_matched"].max() == 1
+    assert toy_retriever.score_components(parsed, cand, mode="bm25")["semantic"] is None
+
+
+def test_fuse_does_not_depend_on_the_scalar_type():
+    c = {"semantic": np.array([0.8, 0.81], dtype=np.float32), "bm25": np.array([1.0, 0.0], dtype=np.float32),
+         "dist_km": None}
+    a, b = fuse(c, alpha=0.95), fuse(c, alpha=np.float64(0.95))
+    assert a.dtype == b.dtype and np.array_equal(a, b)

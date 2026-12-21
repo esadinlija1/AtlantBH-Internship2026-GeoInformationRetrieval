@@ -4,7 +4,8 @@ import json
 import pandas as pd
 import pytest
 
-from geoir.eval.evaluate import compare_modes, evaluate_retriever, load_eval_queries, main
+from geoir.eval.evaluate import (compare_modes, evaluate_fused, evaluate_retriever, grid_search,
+                                 load_eval_queries, main, param_grid, precompute)
 
 QUERIES = [
     {"query": "kafić u Mostaru", "relevant_ids": [31], "category": "spatial"},          # merged id of POI 3
@@ -66,3 +67,29 @@ def test_cli_bm25_writes_json(tmp_path, capsys, toy_table):
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert set(payload["reports"]) == {"bm25"} and payload["reports"]["bm25"]["summary"]["n_queries"] == 3
     assert "=== summary ===" in capsys.readouterr().out
+
+
+def _labelled():
+    return [{**q, "query_id": str(i), "tags": q.get("tags", []), "category": q.get("category")}
+            for i, q in enumerate(QUERIES)]
+
+
+@pytest.mark.parametrize("params", [{}, {"fusion": "rrf", "rrf_k": 20}, {"alpha": 0.3, "sem_norm": "minmax"}])
+def test_evaluate_fused_matches_evaluate_retriever(toy_retriever, params):
+    queries = _labelled()
+    direct = evaluate_retriever(toy_retriever, queries, "hybrid", **params)
+    fused = evaluate_fused(precompute(toy_retriever, queries), queries, **params)
+    cols = ["retrieved_ids", "first_relevant_rank", "Hit@10", "MRR@10", "NDCG@10", "city_filter", "top1_name"]
+    pd.testing.assert_frame_equal(fused.per_query[cols], direct.per_query[cols])
+    pd.testing.assert_frame_equal(fused.by_slice, direct.by_slice)
+
+
+def test_grid_search_sorts_by_ndcg_and_splits_categories(toy_retriever):
+    queries = _labelled()
+    cache = precompute(toy_retriever, queries)
+    grid = param_grid(alpha=[0.0, 1.0]) + param_grid(fusion=["rrf"], rrf_k=[20, 60])
+    table = grid_search(cache, queries, grid)
+    assert len(table) == 4 and list(table["NDCG@10"]) == sorted(table["NDCG@10"], reverse=True)
+    assert {"NDCG@10 spatial", "MRR@10 descriptive", "Hit@10 spatial"} <= set(table.columns)
+    with pytest.raises(ValueError, match="not the ones"):
+        evaluate_fused(cache, queries[:2])
