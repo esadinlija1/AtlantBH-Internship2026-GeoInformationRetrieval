@@ -23,11 +23,16 @@ from geoir.utils import parse_tags
 
 IN_PATH = Path("data/interim/pois_dedup.parquet")
 BOUNDARIES_PATH = Path("data/interim/boundaries.parquet")
+PLACES_PATH = Path("data/interim/places.parquet")
 MODEL_NAME = "intfloat/multilingual-e5-base"
 USE_PREFIX = False        # nlp_text and queries are embedded as they are, without e5 "passage: " / "query: "
 
 # ------------------------------------------------------------------------------------------ 2.3 location
 ADMIN_LEVELS = {"entity": "4", "canton": "5", "city_unit": "6", "municipality": "7"}
+# neighbourhood polygons: admin level 8 (mjesne zajednice, e.g. in Sarajevo), 9 (naselja), 10 (MZ in Banja Luka)
+NEIGHBOURHOOD_LEVELS = ("8", "9", "10")
+NEIGHBOURHOOD_MAX_DISTANCE_M = 1000      # a POI outside every polygon takes the nearest place point this close
+METRIC_CRS = "EPSG:32634"                # UTM 34N, metres
 NEIGHBOURS = ("RS", "HR", "ME")
 CYR2LAT = dict(zip("абвгдђежзијклљмнњопрстћуфхцчџш",
                    ["a", "b", "v", "g", "d", "đ", "e", "ž", "z", "i", "j", "k", "l", "lj", "m",
@@ -67,7 +72,7 @@ EXTENDED_VALUES = frozenset({
 NOT_FILTER_KEYS = frozenset({"name", *NAME_KEYS, *KEY_TAGS, "source", "ownership"})
 
 OUTPUT_COLUMNS = ["id", "osm_type", "primary_name", "aliases", "primary_category", "category_key", "lat", "lon",
-                  "street", "housenumber", "postcode", "city", "city_source", "canton", "entity", "opening_hours",
+                  "street", "housenumber", "postcode", "city", "city_source", "neighbourhood", "canton", "entity", "opening_hours",
                   "contact", "filters", "wikidata", "merged_ids", "nlp_text", "geometry"]
 
 
@@ -104,10 +109,17 @@ def is_foreign(tags) -> bool:
             or any(k.startswith("ISO3166") and str(v).startswith(NEIGHBOURS) for k, v in t.items()))
 
 
+def bih_outline(bounds: gpd.GeoDataFrame):
+    """The country polygon (admin level 2) of the boundaries."""
+    level2 = bounds[(bounds["admin_level"] == "2") & bounds["name"].str.contains("Bosna", na=False)
+                    & bounds.geometry.geom_type.isin(["Polygon", "MultiPolygon"])]
+    return level2.geometry.iloc[0]
+
+
 def bih_boundaries(bounds: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     """Named BiH administrative polygons: foreign units and units outside the country outline removed."""
+    bih = bih_outline(bounds)
     bounds = bounds[bounds.geometry.geom_type.isin(["Polygon", "MultiPolygon"]) & bounds["name"].notna()]
-    bih = bounds[(bounds["admin_level"] == "2") & bounds["name"].str.contains("Bosna", na=False)].geometry.iloc[0]
     foreign = bounds["tags"].map(is_foreign)
     return bounds[~foreign & bounds.geometry.representative_point().within(bih)]
 
@@ -171,6 +183,62 @@ def resolve_city(osm_city: pd.Series, admin: pd.DataFrame) -> tuple[pd.Series, p
 
 
 # --------------------------------------------------------------------------------------------- 2.4
+# "Grbavica II", "Dobrinja IV": parts of one neighbourhood, which queries name without the number
+_ROMAN_SUFFIX = re.compile(r"\s+(?:I|II|III|IV|V|VI|VII|VIII|IX|X)$")
+
+
+def clean_neighbourhood_name(name) -> str | None:
+    """Latin script, without "MZ" / "Mjesna zajednica" / "Mesna zajednica", quotes, "(…)" and a final Roman
+    numeral: 'MZ "Bistrik"' -> 'Bistrik', 'Месна заједница Саставци' -> 'Sastavci', 'Grbavica II' -> 'Grbavica';
+    None for names with digits."""
+    cleaned = clean_place_name(latin_admin_name(name))
+    return _ROMAN_SUFFIX.sub("", cleaned) if cleaned else cleaned
+
+
+def neighbourhood_units(points: gpd.GeoSeries, bounds: gpd.GeoDataFrame, places: gpd.GeoDataFrame | None,
+                        city: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Neighbourhood of each POI and where it came from ("polygon" / "point" / None).
+
+    1. the smallest NEIGHBOURHOOD_LEVELS boundary or place polygon that contains the POI;
+    2. otherwise the nearest place point within NEIGHBOURHOOD_MAX_DISTANCE_M (in METRIC_CRS).
+    A unit with the POI's own city name (the level 9 "naselje Mostar" around the town) is not a neighbourhood and
+    is skipped. `bounds` are BiH boundaries (`bih_boundaries`); `places` are extract.py places inside BiH."""
+    pts = gpd.GeoDataFrame(geometry=points, crs=points.crs).to_crs(METRIC_CRS)
+    city_key = city.map(place_key)
+    name = pd.Series(None, index=points.index, dtype=object)
+    source = pd.Series(None, index=points.index, dtype=object)
+
+    def usable(joined: pd.DataFrame) -> pd.DataFrame:
+        joined = joined[joined["nb"].notna()]
+        return joined[joined["nb"].map(place_key) != city_key.reindex(joined.index)]
+
+    polys = bounds.loc[bounds["admin_level"].isin(NEIGHBOURHOOD_LEVELS), ["name", "geometry"]]
+    if places is not None:
+        is_poly = places.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
+        polys = pd.concat([polys, places.loc[is_poly, ["name", "geometry"]].to_crs(polys.crs)], ignore_index=True)
+    polys = gpd.GeoDataFrame(polys.assign(nb=polys["name"].map(clean_neighbourhood_name)), crs=bounds.crs)
+    polys = polys.dropna(subset=["nb"]).to_crs(METRIC_CRS)
+    polys["area"] = polys.geometry.area
+    if len(polys):
+        inside = usable(gpd.sjoin(pts, polys[["nb", "area", "geometry"]], how="left", predicate="within"))
+        best = inside.sort_values("area", kind="mergesort")
+        best = best[~best.index.duplicated()]["nb"]                       # smallest containing unit
+        name.loc[best.index], source.loc[best.index] = best, "polygon"
+
+    if places is not None:
+        pp = places[places.geometry.geom_type == "Point"]
+        pp = gpd.GeoDataFrame({"nb": pp["name"].map(clean_neighbourhood_name)}, geometry=pp.geometry,
+                              crs=places.crs).dropna(subset=["nb"]).to_crs(METRIC_CRS)
+        rest = pts.loc[name.isna()]
+        if len(pp) and len(rest):
+            near = gpd.sjoin_nearest(rest, pp, how="inner", max_distance=NEIGHBOURHOOD_MAX_DISTANCE_M,
+                                     distance_col="dist_m")
+            near = usable(near).sort_values("dist_m", kind="mergesort")
+            near = near[~near.index.duplicated()]["nb"]
+            name.loc[near.index], source.loc[near.index] = near, "point"
+    return name.where(name.notna(), None), source.where(source.notna(), None)
+
+
 def split_values(v) -> list[str]:
     return [p.strip() for p in str(v).split(";") if p.strip()]
 
@@ -285,16 +353,23 @@ def nlp_text_of(a: Mapping, name: str | None, aliases: list[str], flt: Mapping[s
 
 
 
-def build_table(gdf: gpd.GeoDataFrame, boundaries: gpd.GeoDataFrame, verbose: bool = True) -> gpd.GeoDataFrame:
-    """Steps 2.1-2.5: the deduplicated POIs (with `merged_ids`) -> the search table, OUTPUT_COLUMNS."""
+def build_table(gdf: gpd.GeoDataFrame, boundaries: gpd.GeoDataFrame, verbose: bool = True,
+                places: gpd.GeoDataFrame | None = None) -> gpd.GeoDataFrame:
+    """Steps 2.1-2.5: the deduplicated POIs (with `merged_ids`) -> the search table, OUTPUT_COLUMNS. `places`
+    (extract.py places.parquet) adds the neighbourhood points; without it only polygons give a neighbourhood."""
     log = print if verbose else (lambda *a, **k: None)
     attrs = {idx: clean_attrs(row) for idx, row in gdf.iterrows()}                      # 2.1
     rep_pt = representative_points(gdf.geometry)                                        # 2.2
-    admin = admin_units(rep_pt, bih_boundaries(boundaries))                             # 2.3
+    bih_bounds = bih_boundaries(boundaries)
+    admin = admin_units(rep_pt, bih_bounds)                                             # 2.3
     osm_city = pd.Series({i: a.get("addr:city") for i, a in attrs.items()}, dtype=object)
     admin["city"], admin["city_source"] = resolve_city(osm_city, admin)
+    if places is not None:
+        places = places[places.geometry.representative_point().within(bih_outline(boundaries))]
+    admin["neighbourhood"], nb_source = neighbourhood_units(rep_pt, bih_bounds, places, admin["city"])
     log(f"location: entity {admin['entity'].notna().mean():.1%}, canton {admin['canton'].notna().mean():.1%}, "
-        f"city {admin['city'].notna().mean():.1%} ({admin['city_source'].value_counts().to_dict()})")
+        f"city {admin['city'].notna().mean():.1%} ({admin['city_source'].value_counts().to_dict()}), "
+        f"neighbourhood {admin['neighbourhood'].notna().mean():.1%} ({nb_source.value_counts().to_dict()})")
 
     records = []
     for idx, a in attrs.items():                                                        # 2.4
@@ -316,7 +391,7 @@ def build_table(gdf: gpd.GeoDataFrame, boundaries: gpd.GeoDataFrame, verbose: bo
         })
     table = pd.DataFrame(records, index=gdf.index).assign(
         id=gdf["id"], osm_type=gdf["osm_type"], lat=rep_pt.y, lon=rep_pt.x, merged_ids=gdf["merged_ids"],
-        **{c: admin[c] for c in ("city", "city_source", "canton", "entity")})
+        **{c: admin[c] for c in ("city", "city_source", "neighbourhood", "canton", "entity")})
     out = gpd.GeoDataFrame(table, geometry=gdf.geometry, crs=gdf.crs)[OUTPUT_COLUMNS].reset_index(drop=True)
 
     n_words = out["nlp_text"].str.split().str.len()
@@ -384,6 +459,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--input", type=Path, default=IN_PATH, help=f"deduplicated POIs (default {IN_PATH})")
     ap.add_argument("--boundaries", type=Path, default=BOUNDARIES_PATH,
                     help=f"admin boundaries from extract.py (default {BOUNDARIES_PATH})")
+    ap.add_argument("--places", type=Path, default=PLACES_PATH,
+                    help=f"neighbourhood points from extract.py (default {PLACES_PATH}; skipped if missing)")
     ap.add_argument("--processed-dir", type=Path, default=PROCESSED_DIR,
                     help=f"output folder (default {PROCESSED_DIR})")
     ap.add_argument("--version", default=None,
@@ -404,7 +481,10 @@ def main(argv: list[str] | None = None) -> None:
     paths.manifest.unlink(missing_ok=True)          # an old manifest must not describe new, half-written files
     print(f"Dataset version {version} -> {args.processed_dir}")
 
-    table = build_table(gpd.read_parquet(args.input), gpd.read_parquet(args.boundaries))
+    places = gpd.read_parquet(args.places) if args.places.exists() else None
+    if places is None:
+        print(f"{args.places} not found: neighbourhoods from polygons only (run extract.py for the points)")
+    table = build_table(gpd.read_parquet(args.input), gpd.read_parquet(args.boundaries), places=places)
     paths.table.parent.mkdir(parents=True, exist_ok=True)
     table.to_parquet(paths.table)
     print(f"Saved {paths.table}")
@@ -422,7 +502,8 @@ def main(argv: list[str] | None = None) -> None:
         np.save(paths.embeddings, emb)
         print(f"Saved {paths.embeddings} {emb.shape} (row order of {paths.table.name})")
 
-    manifest = build_manifest(version, table, paths, (args.input, args.boundaries), emb, bm25)
+    inputs = (args.input, args.boundaries, *((args.places,) if places is not None else ()))
+    manifest = build_manifest(version, table, paths, inputs, emb, bm25)
     write_manifest(manifest, paths.manifest)
     print(f"Saved {paths.manifest} ({len(manifest['filter_keys'])} filter keys)")
 

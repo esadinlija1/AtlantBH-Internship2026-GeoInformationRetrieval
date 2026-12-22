@@ -3,10 +3,13 @@
 `GeoRetriever.search` runs, for one query:
 
 1. `RuleBasedQueryParser.parse`: city, attribute filters and the residual text;
-2. place filter (`diagnostics["city_filter"]`): if a city was recognized, the candidates are the rows whose
-   `city` equals it, casefolded ("applied"; "fallback" to all rows if no row has that city). Otherwise, if the
-   user's coordinates are given, the POIs within `radius_km` of them ("radius"; "radius_fallback" to all rows if
-   none is that close). Otherwise all rows ("none");
+2. place filter (`diagnostics["city_filter"]`), by the `kind` of the recognized place: a city keeps the rows
+   whose `city` equals it, casefolded ("applied"); a neighbourhood ("Skenderija") the rows whose `neighbourhood`
+   has its `place_key` ("neighbourhood_applied"). If no row has it in that column (or the table has no
+   `neighbourhood` column), the POIs within the place's `default_radius_km` of its centre ("city_radius" /
+   "neighbourhood_radius"); "fallback" to all rows if none is that close. Without a place, if the user's
+   coordinates are given, the POIs within `radius_km` of them ("radius"; "radius_fallback" to all rows if none is
+   that close). Otherwise all rows ("none");
 3. attribute filters: for each candidate, how many of the parsed filters it satisfies (`matched_filters`, scored
    with `geoir.query.filters.filter_satisfied`, the same logic as `matches_poi`);
 4. score components (`GeoRetriever.score_components`): cosine of the query embedding (the residual text when the
@@ -35,7 +38,7 @@ import pandas as pd
 
 from geoir.data.artifacts import PROCESSED_DIR, latest_version, paths_for, read_manifest
 from geoir.query.filters import filter_satisfied, poi_tags
-from geoir.query.gazetteer import CityGazetteer
+from geoir.query.gazetteer import CityGazetteer, place_key
 from geoir.query.models import ParsedQuery
 from geoir.query.parser import RuleBasedQueryParser
 from geoir.retrieval.encoder import MODES, BM25Index, Mode, QueryEncoder, ScoreNorm, normalize_scores
@@ -43,6 +46,8 @@ from geoir.retrieval.encoder import MODES, BM25Index, Mode, QueryEncoder, ScoreN
 # columns a search needs; geometry and the other columns are not loaded from a path
 TABLE_COLUMNS = ["id", "primary_name", "primary_category", "city", "lat", "lon", "merged_ids", "filters",
                  "opening_hours", "nlp_text"]
+# read from a path when the file has them (older versions do not); the default parser's gazetteer uses them
+OPTIONAL_TABLE_COLUMNS = ["neighbourhood"]
 
 
 @dataclass(frozen=True)
@@ -234,7 +239,9 @@ class GeoRetriever:
                  parser: RuleBasedQueryParser | None = None, encoder: QueryEncoder | None = None, *,
                  bm25: BM25Index | None = None, bm25_norm: ScoreNorm = "minmax"):
         if isinstance(table, (str, Path)):
-            table = pd.read_parquet(table, columns=TABLE_COLUMNS)
+            import pyarrow.parquet as pq
+            names = set(pq.read_schema(table).names)
+            table = pd.read_parquet(table, columns=TABLE_COLUMNS + [c for c in OPTIONAL_TABLE_COLUMNS if c in names])
         missing = [c for c in TABLE_COLUMNS if c not in table.columns]
         if missing:
             raise ValueError(f"table is missing columns {missing}")
@@ -260,6 +267,9 @@ class GeoRetriever:
 
         # per-row values a search needs, prepared once
         self._city_key = self.table["city"].astype("string").str.casefold().fillna("").to_numpy(dtype=object)
+        # neighbourhood names are not unified to one spelling in the table: compare by place_key, like the gazetteer
+        self._neighbourhood_key = (self.table["neighbourhood"].map(place_key).to_numpy(dtype=object)
+                                   if "neighbourhood" in self.table.columns else None)
         self._tags = [poi_tags(v) for v in self.table["filters"]]
         self._opening_hours = [v if isinstance(v, str) else None for v in self.table["opening_hours"]]
         self._ids = self.table["id"].astype("int64").to_numpy()
@@ -325,12 +335,29 @@ class GeoRetriever:
     # ----------------------------------------------------------------------------------------- stages
     def city_candidates(self, parsed: ParsedQuery, user_lat: float | None = None, user_lon: float | None = None,
                         radius_km: float = 15.0) -> tuple[np.ndarray, str]:
-        """Row indices left by the place filter, and what happened: "applied" / "fallback" (city named in the
-        query), "radius" / "radius_fallback" (no city, user coordinates given) or "none"."""
+        """Row indices left by the place filter, and what happened: "applied" (rows with the city in `city`),
+        "neighbourhood_applied" (rows with the neighbourhood in `neighbourhood`), "city_radius" /
+        "neighbourhood_radius" (no row has the place in its column: the POIs within its `default_radius_km`),
+        "fallback" (no POI near that place), "radius" / "radius_fallback" (no place, user coordinates given) or
+        "none"."""
         everything = np.arange(len(self.table))
-        if parsed.location is not None:
-            hit = np.flatnonzero(self._city_key == parsed.location.canonical_name.casefold())
-            return (hit, "applied") if hit.size else (everything, "fallback")
+        loc = parsed.location
+        if loc is not None:
+            kind = getattr(loc, "kind", "city")
+            if kind == "neighbourhood":
+                hit = (np.flatnonzero(self._neighbourhood_key == place_key(loc.canonical_name))
+                       if self._neighbourhood_key is not None else np.empty(0, dtype=np.int64))
+                if hit.size:
+                    return hit, "neighbourhood_applied"
+            else:
+                hit = np.flatnonzero(self._city_key == loc.canonical_name.casefold())
+                if hit.size:
+                    return hit, "applied"
+            if _is_coordinate(loc.lat) and _is_coordinate(loc.lon) and loc.default_radius_km > 0:
+                near, how = self.spatial_candidates(float(loc.lat), float(loc.lon), loc.default_radius_km)
+                if how == "radius":
+                    return near, f"{kind}_radius"
+            return everything, "fallback"
         if _is_coordinate(user_lat) and _is_coordinate(user_lon):
             return self.spatial_candidates(float(user_lat), float(user_lon), radius_km)
         return everything, "none"
@@ -445,7 +472,8 @@ class GeoRetriever:
             "alpha": alpha if mode == "hybrid" and fusion == "linear" else None,
             "fusion": fusion if mode == "hybrid" else None,
             "uses_distance": bool(wants and comps["dist_km"] is not None),
-            "radius_km": radius_km if city_filter.startswith("radius") else None,
+            "radius_km": (radius_km if city_filter.startswith("radius")
+                          else parsed.location.default_radius_km if city_filter.endswith("_radius") else None),
         }
         return SearchResponse(parsed=parsed, mode=mode, total_candidates=len(candidates), hits=hits,
                               diagnostics=diagnostics)

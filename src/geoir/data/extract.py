@@ -1,7 +1,7 @@
 """Download and verify the BiH OSM extract, then extract the POIs and administrative boundaries.
 
     python src/geoir/data/extract.py
-    # data/raw/bih.osm.pbf -> data/interim/pois_extended.parquet, data/interim/boundaries.parquet
+    # data/raw/bih.osm.pbf -> data/interim/pois_extended.parquet, boundaries.parquet, places.parquet
 
 The POIs are read with the project's category filter (CUSTOM_FILTER) and extra attributes; they are the input
 of `geoir.data.dedup`. The administrative boundaries are the input of the location step in `geoir.data.prepare`.
@@ -21,6 +21,9 @@ PBF_PATH = RAW_DIR / "bih.osm.pbf"
 MD5_PATH = RAW_DIR / "bih.osm.pbf.md5"
 OUT_PATH = INTERIM_DIR / "pois_extended.parquet"
 BOUNDARIES_PATH = INTERIM_DIR / "boundaries.parquet"
+PLACES_PATH = INTERIM_DIR / "places.parquet"
+# named parts of a town (mostly points in OSM); prepare.py assigns them to POIs as `neighbourhood`
+PLACE_VALUES = ["suburb", "neighbourhood", "quarter"]
 
 # categories of the search dataset (the default pyrosm filter brings in parking lots and benches and misses
 # natural and historic sites; see eda.ipynb)
@@ -116,6 +119,14 @@ def extract_boundaries(osm: OSM):
     return osm.get_boundaries(boundary_type="administrative")
 
 
+def extract_places(osm: OSM):
+    """Neighbourhoods, quarters and suburbs (place=PLACE_VALUES) from the PBF: points, and a few polygons."""
+    places = osm.get_data_by_custom_criteria(custom_filter={"place": PLACE_VALUES}, osm_keys_to_keep="place",
+                                             filter_type="keep", extra_attributes=["name"], keep_nodes=True,
+                                             keep_ways=True, keep_relations=True)
+    return places[["id", "osm_type", "place", "name", "tags", "geometry"]]
+
+
 if __name__ == "__main__":
     ensure_data()
     osm = OSM(str(PBF_PATH))
@@ -131,3 +142,8 @@ if __name__ == "__main__":
     print(f"Boundaries: {len(bounds)}, by admin_level: {bounds['admin_level'].value_counts().to_dict()}")
     bounds.to_parquet(BOUNDARIES_PATH)
     print(f"Saved {BOUNDARIES_PATH}")
+
+    places = extract_places(osm)
+    print(f"Places: {len(places)}, by kind: {places['place'].value_counts().to_dict()}")
+    places.to_parquet(PLACES_PATH)
+    print(f"Saved {PLACES_PATH}")

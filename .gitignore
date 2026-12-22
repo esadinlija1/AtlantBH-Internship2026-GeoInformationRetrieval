@@ -9,3 +9,5 @@ wheels/
 # Virtual environments & local data
 .venv/
 /data/
+# local secrets
+.env

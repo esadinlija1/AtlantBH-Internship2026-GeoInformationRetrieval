@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from shapely.geometry import Point, box
 
-from geoir.data.prepare import (OUTPUT_COLUMNS, admin_units, bih_boundaries, build_table, category_of, clean_city_name,
+from geoir.data.prepare import (OUTPUT_COLUMNS, admin_units, clean_neighbourhood_name, neighbourhood_units, bih_boundaries, build_table, category_of, clean_city_name,
                                 contact_of,
                                 embed, filters_of, is_filter_value, is_foreign, latin_admin_name,
                                 names_of, nlp_text_of, representative_points, resolve_city, to_latin)
@@ -336,3 +336,32 @@ def test_place_of_worship_labels_need_all_conditions():
     assert "džamija" in mosque and "crkva" not in mosque
     assert "katolička crkva" in church and "džamija" not in church
     assert "džamija" not in nlp_text_of({"amenity": "school", "religion": "muslim"}, None, [], {})
+
+
+@pytest.mark.parametrize("raw, name", [('MZ "Bistrik"', "Bistrik"), ("Mjesna zajednica Šuica", "Šuica"),
+                                       ("Месна заједница Саставци", "Sastavci"), ("Гомјеница / Gomjenica", "Gomjenica"),
+                                       ("Grbavica II", "Grbavica"), ("Dobrinja IV", "Dobrinja"), ("Istok I", "Istok"),
+                                       ("Ivan", "Ivan"), ("Jabušlje 1", None), (None, None)])
+def test_clean_neighbourhood_name(raw, name):
+    assert clean_neighbourhood_name(raw) == name
+
+
+def test_neighbourhood_units_polygon_then_nearest_point():
+    # degrees near 43.85 N: 0.01 lon ~ 0.8 km, 0.01 lat ~ 1.1 km
+    bounds = gpd.GeoDataFrame({
+        "name": ["MZ Velika", "MZ Mala", "Grad"],
+        "admin_level": ["8", "8", "9"],
+        "geometry": [box(18.00, 43.80, 18.10, 43.90), box(18.00, 43.80, 18.02, 43.82), box(18.2, 43.8, 18.4, 43.9)],
+    }, crs="EPSG:4326")
+    places = gpd.GeoDataFrame({"name": ["Skenderija", "Daleko"]},
+                              geometry=[Point(18.305, 43.85), Point(18.60, 43.85)], crs="EPSG:4326")
+    pts = gpd.GeoSeries([Point(18.01, 43.81), Point(18.05, 43.85), Point(18.30, 43.85), Point(18.39, 43.85),
+                         Point(18.55, 43.85)], crs="EPSG:4326")
+    city = pd.Series(["X", "X", "Grad", "Grad", None])
+    name, source = neighbourhood_units(pts, bounds, places, city)
+    assert name.tolist() == ["Mala",            # the smallest polygon that contains it
+                             "Velika",
+                             "Skenderija",      # "Grad" is the POI's own city: the nearest point (0.4 km) instead
+                             None,              # 6.8 km from Skenderija: too far
+                             None]              # "Daleko" is 4 km away
+    assert source.tolist() == ["polygon", "polygon", "point", None, None]

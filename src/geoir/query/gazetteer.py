@@ -30,6 +30,10 @@ from typing import Sequence
 from geoir.query.normalize import NormalizedQuery, fold_diacritics, normalize_query
 
 CITY_RADIUS_KM = 5.0
+NEIGHBOURHOOD_RADIUS_KM = 1.5
+# a neighbourhood name whose POIs lie farther apart than this (the same name in several towns: "Mahala",
+# "Centar") is not one place and is left out of the gazetteer
+NEIGHBOURHOOD_MAX_SPREAD_KM = 3.0
 DEFAULT_PARQUET = Path(__file__).resolve().parents[3] / "data" / "processed" / "pois_clean.parquet"
 
 LOCATION_PREPOSITIONS = frozenset({"u", "na", "iz", "oko", "blizu", "kod", "pored", "za", "in", "near", "at"})
@@ -39,14 +43,21 @@ ADMIN_WORDS = frozenset({
     "naselje", "naselja", "naselju", "mjesto", "mjesta", "mjestu", "municipality", "city", "town",
 })
 # columns read by from_parquet, in priority order (a name already taken by an earlier column is not added again)
-CITY_COLUMNS = ("city", "settlement", "municipality")
-ADMIN_PREFIX = re.compile(r"^(?:grad|op[cćč]ina|op[sš]tina|mz|mjesna zajednica)\s+", re.IGNORECASE)
+CITY_COLUMNS = ("city", "settlement", "municipality", "neighbourhood")
+# search radius and `kind` of the entries of a column; the other columns are cities (CITY_RADIUS_KM)
+COLUMN_RADIUS_KM = {"neighbourhood": NEIGHBOURHOOD_RADIUS_KM}
+COLUMN_KIND = {"neighbourhood": "neighbourhood"}
+ADMIN_PREFIX = re.compile(r"^(?:grad|op[cćč]ina|op[sš]tina|mz|mjesna zajednica|mesna zajednica)\s+", re.IGNORECASE)
 # place names that are also everyday words; taking them as locations would eat query words
 # ("jezero" = lake, "turbe" = tomb, "bijela" = white, "janje" = lamb, "središte" = centre, ...)
 AMBIGUOUS_NAMES = frozenset({
     "jezero", "turbe", "bijela", "mokro", "stijena", "potoci", "brda", "brdo", "dolovi", "dubrave", "gorica", "vida",
     "bok", "trn", "prud", "kamenica", "janja", "becko", "srediste", "dijelovi", "novo selo", "crkvina", "polje",
     "most", "luka", "grad", "selo", "centar",
+    # neighbourhood names that are everyday query words ("pizza do 10 km", "velika pijaca", "kafić kraj rijeke")
+    "do", "novi", "velika", "kraj", "rudnik", "kula", "carina", "potok", "kanal", "stop", "kamen", "cesma", "ploca",
+    "kuka", "slap", "vrela", "srednje", "police", "pivnice", "mesari", "zlatari", "igri", "oaza", "stup", "nasip",
+    "gora", "kolo", "uvala", "prolaz", "istok", "jug", "zapad",
 })
 
 
@@ -56,6 +67,7 @@ class LocationEntry:
     lat: float
     lon: float
     default_radius_km: float
+    kind: str = "city"         # "city" or "neighbourhood": the CITY_COLUMNS column the entry comes from
 
 
 @dataclass(frozen=True)
@@ -70,8 +82,12 @@ class GazetteerResult:
     folded: str                # fold_diacritics(clean)
 
 
-def city(name: str, lat: float, lon: float, radius_km: float = CITY_RADIUS_KM) -> LocationEntry:
-    return LocationEntry(name, lat, lon, radius_km)
+def city(name: str, lat: float, lon: float, radius_km: float = CITY_RADIUS_KM, kind: str = "city") -> LocationEntry:
+    return LocationEntry(name, lat, lon, radius_km, kind)
+
+
+def neighbourhood(name: str, lat: float, lon: float, radius_km: float = NEIGHBOURHOOD_RADIUS_KM) -> LocationEntry:
+    return LocationEntry(name, lat, lon, radius_km, "neighbourhood")
 
 
 # --------------------------------------------------------------------------------------------- case forms
@@ -176,6 +192,7 @@ class CityGazetteer:
         self._max_words = max((len(k) for k in index), default=0)
         # all surface forms, longest first (for inspection; matching itself picks longest-first per query)
         self.surface_forms: tuple[str, ...] = tuple(sorted((" ".join(k) for k in index), key=lambda s: (-len(s), s)))
+        self.skipped: tuple[tuple[str, str, str], ...] = ()     # (column, name, reason) left out by from_frame
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -209,18 +226,30 @@ class CityGazetteer:
 
     @classmethod
     def from_frame(cls, df, *, min_city_pois: int = 1) -> "CityGazetteer":
-        """Cities from an in-memory table with `lat`, `lon` and any of CITY_COLUMNS (e.g. a loaded pois_v3)."""
+        """Places from an in-memory table with `lat`, `lon` and any of CITY_COLUMNS (e.g. a loaded pois_v3).
+
+        Earlier columns win a shared name, so a neighbourhood never shadows a city. Neighbourhoods get
+        NEIGHBOURHOOD_RADIUS_KM and kind "neighbourhood"; one whose POIs are more than
+        NEIGHBOURHOOD_MAX_SPREAD_KM apart (the 90th percentile distance from their median) is skipped, and the
+        skipped names are in `gazetteer.skipped`."""
         city_cols = [c for c in CITY_COLUMNS if c in df.columns]
         df = df[["lat", "lon", *city_cols]].dropna(subset=["lat", "lon"])
 
         cities: list[LocationEntry] = []
         taken: set[str] = set()
+        skipped: list[tuple[str, str, str]] = []
         for col in city_cols:
-            for key, name, lat, lon in _group_places(df, col, min_city_pois):
+            spread = NEIGHBOURHOOD_MAX_SPREAD_KM if COLUMN_KIND.get(col) == "neighbourhood" else None
+            places, dropped = _group_places(df, col, min_city_pois, max_spread_km=spread)
+            skipped += [(col, name, why) for name, why in dropped]
+            for key, name, lat, lon in places:
                 if key not in taken:
                     taken.add(key)
-                    cities.append(city(name, lat, lon))
-        return cls.from_entries(cities)
+                    cities.append(city(name, lat, lon, COLUMN_RADIUS_KM.get(col, CITY_RADIUS_KM),
+                                       COLUMN_KIND.get(col, "city")))
+        gazetteer = cls.from_entries(cities)
+        gazetteer.skipped = tuple(skipped)
+        return gazetteer
 
     # ----------------------------------------------------------------------------------------- matching
     def _matches(self, folded_tokens: list[str]) -> list[_Match]:
@@ -295,17 +324,33 @@ def clean_place_name(raw) -> str | None:
     return s
 
 
-def _group_places(df, col: str, min_pois: int):
-    """[(key, display name, median lat, median lon)] for one column, most POIs first; ambiguous names skipped."""
+def _spread_km(lat, lon) -> float:
+    """90th percentile distance (km, equirectangular) of the points from their median."""
+    import numpy as np
+    lat, lon = np.asarray(lat, dtype=float), np.asarray(lon, dtype=float)
+    lat0, lon0 = np.median(lat), np.median(lon)
+    d = np.hypot((lat - lat0) * 110.57, (lon - lon0) * 111.32 * np.cos(np.radians(lat0)))
+    return float(np.quantile(d, 0.9))
+
+
+def _group_places(df, col: str, min_pois: int, max_spread_km: float | None = None):
+    """For one column: [(key, display name, median lat, median lon)], most POIs first, and the skipped
+    [(name, reason)]: ambiguous names (AMBIGUOUS_NAMES) and, with `max_spread_km`, names spread over a larger area."""
     names = df[col].map(clean_place_name)
     keys = names.map(lambda n: _place_key(n) if isinstance(n, str) else None)
     sub = df.assign(place_name=names, place_key=keys).dropna(subset=["place_key"])
     sub = sub[sub["place_key"] != ""]
-    out = []
+    out, skipped = [], []
     for key, rows in sub.groupby("place_key", sort=True):
-        if len(rows) < min_pois or _fold(rows["place_name"].iloc[0]) in AMBIGUOUS_NAMES:
+        if len(rows) < min_pois:
             continue
         name = preferred_spelling(rows["place_name"].value_counts())
+        if _fold(rows["place_name"].iloc[0]) in AMBIGUOUS_NAMES:
+            skipped.append((name, "ambiguous"))
+            continue
+        if max_spread_km is not None and (spread := _spread_km(rows.lat, rows.lon)) > max_spread_km:
+            skipped.append((name, f"spread {spread:.1f} km"))
+            continue
         out.append((len(rows), key, name, round(float(rows.lat.median()), 5), round(float(rows.lon.median()), 5)))
     out.sort(key=lambda t: (-t[0], t[1]))
-    return [t[1:] for t in out]
+    return [t[1:] for t in out], skipped

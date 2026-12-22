@@ -195,3 +195,32 @@ def test_fuse_does_not_depend_on_the_scalar_type():
          "dist_km": None}
     a, b = fuse(c, alpha=0.95), fuse(c, alpha=np.float64(0.95))
     assert a.dtype == b.dtype and np.array_equal(a, b)
+
+
+def test_neighbourhood_query_keeps_the_pois_around_it(bow_model):
+    import pandas as pd
+    rows = [  # (id, name, text, city, neighbourhood, lat, lon)
+        (1, "Kafić Sken", "kafic", "Sarajevo", "Skenderija", 43.8555, 18.4140),
+        (2, "Kafić Sken 2", "kafic", "Sarajevo", "Skenderija", 43.8560, 18.4150),
+        (3, "Kafić Marijin Dvor", "kafic", "Sarajevo", None, 43.8580, 18.4050),     # ~0.8 km, no neighbourhood
+        (4, "Kafić Ilidža", "kafic", "Sarajevo", None, 43.8300, 18.3100),           # ~8.8 km
+        (5, "Kafić Mostar", "kafic", "Mostar", None, 43.3400, 17.8100),
+    ]
+    table = pd.DataFrame([{"id": i, "primary_name": n, "primary_category": "cafe", "city": c, "neighbourhood": nb,
+                           "lat": la, "lon": lo, "merged_ids": [], "filters": None, "opening_hours": None,
+                           "nlp_text": t} for i, n, t, c, nb, la, lo in rows])
+    r = GeoRetriever(table, bow_model.encode(list(table["nlp_text"])), encoder=QueryEncoder(model=bow_model))
+    res = r.search("kafić na Skenderiji", mode="bm25")
+    assert res.parsed.location.canonical_name == "Skenderija" and res.parsed.location.kind == "neighbourhood"
+    assert res.diagnostics["city_filter"] == "neighbourhood_applied" and res.diagnostics["radius_km"] is None
+    assert sorted(res.ids) == [1, 2]                       # by the neighbourhood column: POI 3 is near, but not in it
+    city = r.search("kafić u Sarajevu", mode="bm25")
+    assert city.diagnostics["city_filter"] == "applied" and sorted(city.ids) == [1, 2, 3, 4]
+
+    # a table without the neighbourhood column: the POIs within the neighbourhood's radius instead
+    gaz = r.parser.gazetteer
+    bare = GeoRetriever(table.drop(columns="neighbourhood"), r.embeddings, RuleBasedQueryParser(gaz),
+                        QueryEncoder(model=bow_model))
+    res = bare.search("kafić na Skenderiji", mode="bm25")
+    assert res.diagnostics["city_filter"] == "neighbourhood_radius" and res.diagnostics["radius_km"] == 1.5
+    assert sorted(res.ids) == [1, 2, 3]

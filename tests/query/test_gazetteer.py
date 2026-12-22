@@ -252,3 +252,22 @@ def test_real_gazetteer_contents(real):
     assert abs(sarajevo.lat - 43.86) < 0.05 and abs(sarajevo.lon - 18.41) < 0.07
     assert real.lookup("Ilidža").canonical_name == "Ilidža"              # municipality, matched as a city
     assert real.extract("pita na Skenderiji").location is None           # neighbourhoods are not in the gazetteer
+
+
+# --------------------------------------------------------------------------- neighbourhoods
+def test_from_frame_neighbourhoods_get_a_small_radius_and_never_shadow_a_city():
+    import pandas as pd
+    df = pd.DataFrame({
+        "lat": [43.856, 43.857, 43.855, 43.34, 43.86, 44.20, 43.35],
+        "lon": [18.410, 18.411, 18.412, 17.81, 18.42, 17.90, 17.80],
+        "city": ["Sarajevo", "Sarajevo", "Sarajevo", "Mostar", "Sarajevo", "Zenica", "Mostar"],
+        "neighbourhood": ["Skenderija", "MZ \"Skenderija\"", "Skenderija", "Mostar", "Mahala", "Mahala", None],
+    })
+    gaz = CityGazetteer.from_frame(df)
+    sken = gaz.lookup("Skenderiji")
+    assert sken.canonical_name == "Skenderija" and sken.kind == "neighbourhood" and sken.default_radius_km == 1.5
+    assert gaz.lookup("Mostar").kind == "city" and gaz.lookup("Mostar").default_radius_km == 5.0
+    assert gaz.lookup("Mahala") is None                                     # Sarajevo + Zenica: not one place
+    assert any(c == "neighbourhood" and n == "Mahala" and w.startswith("spread") for c, n, w in gaz.skipped)
+    r = gaz.extract("kafić na Skenderiji")
+    assert r.location.kind == "neighbourhood" and r.clean == "kafić"
