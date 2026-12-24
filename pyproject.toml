@@ -36,8 +36,14 @@ dev = [
     "jupyterlab>=4.6.5",
     "pytest>=9.2.0",
 ]
+train = [
+    "mlflow>=3.19.0",
+]
+
+[tool.uv]
+default-groups = ["dev", "train"]   # `uv sync` keeps mlflow (training only, not imported by geoir)
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "src/geoir/query", "src/geoir/retrieval", "src/geoir/eval", "src/geoir/db",
-             "src/geoir/resources"]
+             "src/geoir/resources", "src/geoir/nlu"]
 addopts = "--doctest-modules --import-mode=importlib"
